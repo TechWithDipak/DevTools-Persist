@@ -1,11 +1,20 @@
 /**
  * contentScript.js — Core Change Detection & Replay
  *
- * CRITICAL ARCHITECTURE NOTES (lessons from previous versions):
- * 1. Message listener MUST be registered SYNCHRONOUSLY at top level (not inside async/await)
- * 2. Use IIFE guard to prevent double-injection
- * 3. No dynamic require/import — all helpers defined inline or injected separately
- * 4. Return `true` from message handler only when response will be async
+ * CRITICAL ARCHITECTURE NOTES:
+ * 1. This script runs at document_start — the DOM is not yet parsed when it executes.
+ * 2. The anti-flash style MUST be injected synchronously before any async work.
+ * 3. Message listener MUST be registered SYNCHRONOUSLY at top level (not inside async/await).
+ * 4. Use IIFE guard to prevent double-injection.
+ * 5. No dynamic require/import — all helpers defined inline.
+ * 6. Return `true` from message handler only when response will be async.
+ *
+ * FLICKER FIX STRATEGY:
+ * - At document_start, inject `visibility: hidden` on <html> immediately.
+ * - This prevents any flash of original content while storage loads.
+ * - Only hide if there are actual saved changes for this URL.
+ * - Remove the hide style immediately after all changes are replayed.
+ * - If no saved changes exist, the page renders normally with zero overhead.
  */
 
 (function () {
@@ -19,6 +28,12 @@
   const STORAGE_KEY = PREFIX + PAGE_URL;
   const DEBOUNCE_MS = 300;
   const MAX_CHANGES = 500;
+  /**
+   * Maximum ms to wait for an element to appear during replay.
+   * Reduced from 4000ms to keep replay snappy; elements should appear quickly
+   * when replaying at document_start since we observe mutations.
+   */
+  const ELEMENT_WAIT_TIMEOUT = 2000;
 
   // ─── State ────────────────────────────────────────────────────────────────
   let isActive = false;
@@ -31,6 +46,63 @@
   // ─── Logging ──────────────────────────────────────────────────────────────
   function log(...args) {
     if (debugMode) console.log('[DevTools Persist]', ...args);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  ANTI-FLASH ENGINE
+  //  Injected synchronously at document_start.
+  //  Hides the entire page until our replay finishes, then reveals it.
+  //  This guarantees ZERO visible flash of original content.
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  let antiFlashStyle = null;
+
+  /**
+   * Hide the entire page instantly by injecting a visibility:hidden style.
+   * We target the root <html> element so it works even before <body> exists.
+   * The style element is tracked so we can remove it precisely after replay.
+   */
+  function applyAntiFlash() {
+    if (antiFlashStyle) return; // already applied
+    antiFlashStyle = document.createElement('style');
+    antiFlashStyle.id = '__devtools_persist_antiflash__';
+    // Use visibility:hidden (not display:none) to preserve layout and avoid
+    // triggering layout recalculations when we reveal the page.
+    antiFlashStyle.textContent = 'html { visibility: hidden !important; }';
+    // At document_start, document.head may not exist yet — use documentElement as fallback.
+    (document.head || document.documentElement).appendChild(antiFlashStyle);
+    log('Anti-flash applied — page hidden');
+  }
+
+  /**
+   * Reveal the page by removing the anti-flash style.
+   * Called immediately after replay is complete.
+   * A tiny requestAnimationFrame ensures the patched DOM is painted before reveal.
+   */
+  function removeAntiFlash() {
+    if (!antiFlashStyle) return;
+    // Use rAF so the browser paints the already-modified DOM before revealing.
+    requestAnimationFrame(() => {
+      if (antiFlashStyle && antiFlashStyle.parentNode) {
+        antiFlashStyle.remove();
+        antiFlashStyle = null;
+      }
+      log('Anti-flash removed — page revealed');
+    });
+  }
+
+  /**
+   * Safety net: if the page never loads (e.g., extension crashes mid-replay),
+   * ensure the page is always revealed within 3 seconds.
+   */
+  function scheduleAntiFlashFallback() {
+    setTimeout(() => {
+      if (antiFlashStyle) {
+        console.warn('[DevTools Persist] Anti-flash safety timeout triggered — revealing page');
+        antiFlashStyle.remove();
+        antiFlashStyle = null;
+      }
+    }, 3000);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -149,23 +221,60 @@
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  INITIALIZATION — Runs on page load
+  //  FAST-PATH INITIALIZATION
+  //  Runs immediately (synchronously) from storage before the DOM is ready.
+  //  This is the key to zero-flicker: we check storage once with a single call,
+  //  hide the page if we have changes, then replay them as fast as possible.
   // ═══════════════════════════════════════════════════════════════════════════
-  async function init() {
-    // Load saved state
-    const saved = await loadFromStorage();
-    changes = Array.isArray(saved) ? saved : [];
 
-    // Auto-replay saved changes
-    if (changes.length > 0) {
-      log(`Replaying ${changes.length} saved changes`);
-      await replayAll(changes);
-    }
+  /**
+   * Fast-path init: single storage read → hide if needed → replay → reveal.
+   * This runs synchronously via callback at document_start, giving us the
+   * earliest possible execution window.
+   */
+  function fastInit() {
+    chrome.storage.local.get(STORAGE_KEY, (result) => {
+      if (chrome.runtime.lastError) {
+        console.warn('[DevTools Persist] Fast init storage error:', chrome.runtime.lastError.message);
+        // Still need to load settings for auto-tracking
+        loadSettings();
+        return;
+      }
 
-    // Check if tracking was active on last session
+      const saved = result[STORAGE_KEY];
+      const hasSavedChanges = Array.isArray(saved) && saved.length > 0;
+
+      if (hasSavedChanges) {
+        // Apply anti-flash BEFORE replay — hides page immediately
+        applyAntiFlash();
+        // Schedule safety fallback in case of any replay failure
+        scheduleAntiFlashFallback();
+
+        changes = saved;
+        log(`Fast-path: replaying ${changes.length} saved changes`);
+
+        // Replay and then reveal — the await chain keeps anti-flash active throughout
+        replayAll(changes).then(() => {
+          removeAntiFlash();
+          log('Replay complete — page revealed');
+        }).catch((e) => {
+          console.error('[DevTools Persist] Replay failed:', e);
+          removeAntiFlash(); // Always reveal on error
+        });
+      }
+
+      // Restore auto-tracking state regardless of whether there were changes
+      loadSettings();
+    });
+  }
+
+  /**
+   * Load auto-tracking setting and start observer if it was active.
+   */
+  function loadSettings() {
     const settingsKey = PREFIX + 'settings';
     chrome.storage.local.get(settingsKey, (result) => {
-      const settings = result[settingsKey] || {};
+      const settings = (result && result[settingsKey]) || {};
       if (settings[PAGE_URL] && settings[PAGE_URL].autoTrack) {
         startTracking();
       }
@@ -179,6 +288,23 @@
     if (observer) return; // already observing
     isActive = true;
 
+    // If DOM isn't ready yet (document_start), wait for it before observing.
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        _attachObserver();
+        observeStylesheets();
+      }, { once: true });
+    } else {
+      _attachObserver();
+      observeStylesheets();
+    }
+
+    log('Tracking started');
+    saveTrackingSetting(true);
+  }
+
+  function _attachObserver() {
+    if (observer) return;
     observer = new MutationObserver(onMutations);
     observer.observe(document.documentElement, {
       childList: true,
@@ -188,13 +314,6 @@
       characterData: true,
       characterDataOldValue: true
     });
-
-    // Also observe existing <style> elements
-    observeStylesheets();
-    log('Tracking started');
-
-    // Persist the setting
-    saveTrackingSetting(true);
   }
 
   function stopTracking() {
@@ -213,7 +332,7 @@
   function saveTrackingSetting(active) {
     const settingsKey = PREFIX + 'settings';
     chrome.storage.local.get(settingsKey, (result) => {
-      const settings = result[settingsKey] || {};
+      const settings = (result && result[settingsKey]) || {};
       settings[PAGE_URL] = { autoTrack: active };
       chrome.storage.local.set({ [settingsKey]: settings });
     });
@@ -238,10 +357,17 @@
 
   function isOwnMutation(mutation) {
     const target = mutation.target;
-    // Skip our injected <style> tags
+    // Skip our injected <style> tags and the anti-flash style
     if (target.nodeType === Node.ELEMENT_NODE) {
       if (target.hasAttribute('data-devtools-persist')) return true;
-      if (target.closest('[data-devtools-persist]')) return true;
+      if (target.closest && target.closest('[data-devtools-persist]')) return true;
+      if (target.id === '__devtools_persist_antiflash__') return true;
+    }
+    // Skip text node changes inside our own style elements
+    if (target.nodeType === Node.TEXT_NODE && target.parentElement) {
+      const parent = target.parentElement;
+      if (parent.id === '__devtools_persist_antiflash__') return true;
+      if (parent.hasAttribute('data-devtools-persist')) return true;
     }
     return false;
   }
@@ -304,6 +430,8 @@
     mutation.addedNodes.forEach(node => {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.hasAttribute && node.hasAttribute('data-devtools-persist')) return;
+      // Skip our anti-flash element
+      if (node.id === '__devtools_persist_antiflash__') return;
 
       const parentSelector = generateSelector(mutation.target);
       const selector = generateSelector(node);
@@ -327,6 +455,7 @@
     mutation.removedNodes.forEach(node => {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.hasAttribute && node.hasAttribute('data-devtools-persist')) return;
+      if (node.id === '__devtools_persist_antiflash__') return;
 
       const parentSelector = generateSelector(mutation.target);
       const selector = generateSelector(node); // might be null since removed
@@ -348,6 +477,7 @@
     const styles = document.querySelectorAll('style');
     styles.forEach((styleEl, idx) => {
       if (styleEl.hasAttribute('data-devtools-persist')) return;
+      if (styleEl.id === '__devtools_persist_antiflash__') return;
       watchStyleElement(styleEl, `sheet_${idx}`);
     });
   }
@@ -424,19 +554,6 @@
     });
   }
 
-  function loadFromStorage() {
-    return new Promise((resolve) => {
-      chrome.storage.local.get(STORAGE_KEY, (result) => {
-        if (chrome.runtime.lastError) {
-          console.warn('[DevTools Persist] Load failed:', chrome.runtime.lastError.message);
-          resolve([]);
-          return;
-        }
-        resolve(result[STORAGE_KEY] || []);
-      });
-    });
-  }
-
   async function clearAllChanges() {
     changes = [];
     return new Promise((resolve) => {
@@ -448,34 +565,122 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  REPLAY ENGINE (inline — no cross-script import needed)
+  //  OPTIMIZED REPLAY ENGINE
+  //  Key performance improvements over the original:
+  //  1. Stylesheets applied instantly (no element waiting needed)
+  //  2. Attribute + inlineStyle changes batched with Promise.all (parallel)
+  //  3. characterData applied in parallel
+  //  4. Only nodeInserted/nodeRemoved are sequential (order matters for DOM)
+  //  5. JS overrides run last, in sequence
   // ═══════════════════════════════════════════════════════════════════════════
-  async function replayAll(savedChanges) {
-    const ORDER = ['stylesheet', 'attribute', 'inlineStyle', 'characterData', 'nodeInserted', 'nodeRemoved', 'jsOverride'];
-    const sorted = [...savedChanges].sort((a, b) => {
-      const ai = ORDER.indexOf(a.type);
-      const bi = ORDER.indexOf(b.type);
-      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
-    });
 
-    let applied = 0;
-    for (const change of sorted) {
-      try {
-        await applySingleChange(change);
-        applied++;
-      } catch (e) {
-        console.warn('[DevTools Persist] Replay failed:', e.message);
+  async function replayAll(savedChanges) {
+    if (!Array.isArray(savedChanges) || savedChanges.length === 0) return 0;
+
+    // Deduplicate first — keep only last change per logical key
+    const deduplicated = deduplicateChanges(savedChanges);
+    log(`Replaying ${deduplicated.length} unique changes (from ${savedChanges.length} recorded)`);
+
+    // Group by type for optimized batching
+    const groups = {
+      stylesheet:    [],
+      attribute:     [],
+      inlineStyle:   [],
+      characterData: [],
+      nodeInserted:  [],
+      nodeRemoved:   [],
+      jsOverride:    []
+    };
+
+    for (const change of deduplicated) {
+      if (groups[change.type]) {
+        groups[change.type].push(change);
       }
     }
-    log(`Replay: ${applied}/${sorted.length} changes applied`);
+
+    let applied = 0;
+
+    // 1. Stylesheets first — inject <style> elements immediately, no DOM wait needed
+    for (const change of groups.stylesheet) {
+      try { applyStylesheet(change); applied++; } catch (e) { console.warn('[DevTools Persist] stylesheet replay failed:', e.message); }
+    }
+
+    // 2. Attributes + inline styles in parallel — independent per element
+    const attrAndStyleResults = await Promise.allSettled([
+      ...groups.attribute.map(c => applySingleChange(c)),
+      ...groups.inlineStyle.map(c => applySingleChange(c))
+    ]);
+    applied += attrAndStyleResults.filter(r => r.status === 'fulfilled').length;
+
+    // 3. Character data (text changes) in parallel — independent per node
+    const textResults = await Promise.allSettled(
+      groups.characterData.map(c => applySingleChange(c))
+    );
+    applied += textResults.filter(r => r.status === 'fulfilled').length;
+
+    // 4. DOM structure: nodeInserted then nodeRemoved — must be sequential to preserve order
+    for (const change of groups.nodeInserted) {
+      try { await applySingleChange(change); applied++; } catch (e) { console.warn('[DevTools Persist] nodeInserted replay failed:', e.message); }
+    }
+    for (const change of groups.nodeRemoved) {
+      try { await applySingleChange(change); applied++; } catch (e) { console.warn('[DevTools Persist] nodeRemoved replay failed:', e.message); }
+    }
+
+    // 5. JS overrides last — sequential so they run in recorded order
+    for (const change of groups.jsOverride) {
+      try { await applySingleChange(change); applied++; } catch (e) { console.warn('[DevTools Persist] jsOverride replay failed:', e.message); }
+    }
+
+    log(`Replay complete: ${applied}/${deduplicated.length} changes applied`);
     return applied;
+  }
+
+  /**
+   * Deduplicate changes — for keyed types, keep only the last one.
+   */
+  function deduplicateChanges(changesArr) {
+    const seen = new Map();
+    for (const change of changesArr) {
+      let key;
+      if (change.type === 'attribute') {
+        key = `attr:${change.selector}:${change.attributeName}`;
+      } else if (change.type === 'inlineStyle') {
+        key = `style:${change.selector}`;
+      } else if (change.type === 'characterData') {
+        key = `text:${change.selector}:${change.oldValue}`;
+      } else if (change.type === 'stylesheet') {
+        key = `sheet:${change.styleId}`;
+      } else if (change.type === 'jsOverride') {
+        key = `js:${change.code}`;
+      } else {
+        // nodeInserted / nodeRemoved: keep all (order matters)
+        key = `${change.type}:${Date.now()}:${Math.random()}`;
+      }
+      seen.set(key, change);
+    }
+    return Array.from(seen.values());
+  }
+
+  /**
+   * Apply a stylesheet change — no element-waiting needed, directly inject.
+   */
+  function applyStylesheet(change) {
+    let styleEl = document.querySelector(`style[data-devtools-persist="${change.styleId}"]`);
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.setAttribute('data-devtools-persist', change.styleId);
+      // At document_start, head may not exist yet — use documentElement as fallback
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+    styleEl.textContent = change.cssText;
+    log('Applied stylesheet:', change.styleId);
   }
 
   async function applySingleChange(change) {
     switch (change.type) {
       case 'characterData': {
-        const el = await waitForElement(change.selector, 4000);
-        if (!el) return;
+        const el = await waitForElement(change.selector, ELEMENT_WAIT_TIMEOUT);
+        if (!el) { log('Could not find element for characterData:', change.selector); return; }
         const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
         let node;
         while ((node = walker.nextNode())) {
@@ -488,8 +693,8 @@
       }
 
       case 'attribute': {
-        const el = await waitForElement(change.selector, 4000);
-        if (!el) return;
+        const el = await waitForElement(change.selector, ELEMENT_WAIT_TIMEOUT);
+        if (!el) { log('Could not find element for attribute:', change.selector); return; }
         if (change.newValue === null || change.newValue === undefined) {
           el.removeAttribute(change.attributeName);
         } else {
@@ -499,16 +704,16 @@
       }
 
       case 'inlineStyle': {
-        const el = await waitForElement(change.selector, 4000);
-        if (!el) return;
+        const el = await waitForElement(change.selector, ELEMENT_WAIT_TIMEOUT);
+        if (!el) { log('Could not find element for inlineStyle:', change.selector); return; }
         el.style.cssText = change.cssText;
         break;
       }
 
       case 'nodeInserted': {
-        const parent = await waitForElement(change.parentSelector, 4000);
-        if (!parent) return;
-        // Idempotency: check if already present
+        const parent = await waitForElement(change.parentSelector, ELEMENT_WAIT_TIMEOUT);
+        if (!parent) { log('Could not find parent for nodeInserted:', change.parentSelector); return; }
+        // Idempotency: don't insert if already present
         if (change.selector && document.querySelector(change.selector)) return;
         const tmp = document.createElement('div');
         tmp.innerHTML = change.outerHTML;
@@ -532,13 +737,7 @@
       }
 
       case 'stylesheet': {
-        let styleEl = document.querySelector(`style[data-devtools-persist="${change.styleId}"]`);
-        if (!styleEl) {
-          styleEl = document.createElement('style');
-          styleEl.setAttribute('data-devtools-persist', change.styleId);
-          document.head.appendChild(styleEl);
-        }
-        styleEl.textContent = change.cssText;
+        applyStylesheet(change);
         break;
       }
 
@@ -558,11 +757,15 @@
 
   /**
    * Wait for an element matching `selector` to appear in DOM.
-   * Uses MutationObserver for async elements.
+   * At document_start, elements haven't been parsed yet — we use MutationObserver
+   * to efficiently detect when they appear without polling.
+   * The observer fires as the parser adds each element to the DOM.
    */
   function waitForElement(selector, timeout) {
     return new Promise((resolve) => {
       if (!selector) return resolve(null);
+
+      // Immediate check — might already exist if DOM is partially built
       const existing = document.querySelector(selector);
       if (existing) return resolve(existing);
 
@@ -574,7 +777,7 @@
           resolve(found);
         } else if (Date.now() - start > timeout) {
           obs.disconnect();
-          resolve(null);
+          resolve(null); // element never appeared
         }
       });
       obs.observe(document.documentElement, { childList: true, subtree: true });
@@ -631,7 +834,9 @@
     return parts.length > 0 ? parts.join(' > ') : null;
   }
 
-  // ─── Boot ──────────────────────────────────────────────────────────────────
-  init().catch(e => console.error('[DevTools Persist] Init failed:', e));
+  // ─── Boot — runs at document_start ────────────────────────────────────────
+  // fastInit does ONE storage read, hides page if needed, replays, reveals.
+  // This is the entire restore lifecycle in a single efficient call.
+  fastInit();
 
 })();

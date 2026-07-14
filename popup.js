@@ -109,6 +109,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const isOpen = devPanel.style.display !== 'none';
     devPanel.style.display = isOpen ? 'none' : 'block';
     devChevron.classList.toggle('open', !isOpen);
+    devToggleBtn.setAttribute('aria-expanded', String(!isOpen));
   });
 
   // Debug toggle
@@ -364,7 +365,25 @@ document.addEventListener('DOMContentLoaded', function () {
   function showToast(message, type) {
     const toast = document.createElement('div');
     toast.className = 'toast ' + (type || '');
-    toast.textContent = message;
+
+    // Prefix a contextual icon for visual scanning
+    const icons = {
+      success: '✓',
+      error:   '✕',
+      warning: '⚠'
+    };
+    const icon = icons[type];
+    if (icon) {
+      const iconSpan = document.createElement('span');
+      iconSpan.style.cssText = 'font-weight:800;font-size:11px;opacity:0.9';
+      iconSpan.textContent = icon;
+      toast.appendChild(iconSpan);
+    }
+
+    const text = document.createElement('span');
+    text.textContent = message;
+    toast.appendChild(text);
+
     toastContainer.appendChild(toast);
 
     setTimeout(function () {

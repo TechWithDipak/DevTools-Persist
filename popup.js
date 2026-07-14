@@ -278,7 +278,7 @@ document.addEventListener('DOMContentLoaded', function () {
   function refreshStats() {
     if (!currentTabUrl) return;
     const key = 'devtools_persist_' + currentTabUrl;
-    chrome.storage.local.getBytesInUse(null, function (bytes) {
+    chrome.storage.local.getBytesInUse(key, function (bytes) {
       if (chrome.runtime.lastError) return;
       statSize.textContent = formatBytes(bytes);
     });

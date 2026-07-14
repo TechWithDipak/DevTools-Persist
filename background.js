@@ -40,7 +40,7 @@ async function injectContentScript(tabId) {
       files: ['contentScript.js']
     });
   } catch (e) {
-    console.warn('[DevTools Persist] Could not inject content script:', e.message);
+    // Content script already injected or cannot be injected, ignore to prevent console warnings
   }
 }
 

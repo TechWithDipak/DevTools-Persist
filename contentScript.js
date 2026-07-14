@@ -235,7 +235,7 @@
   function fastInit() {
     chrome.storage.local.get(STORAGE_KEY, (result) => {
       if (chrome.runtime.lastError) {
-        console.warn('[DevTools Persist] Fast init storage error:', chrome.runtime.lastError.message);
+        if (debugMode) console.warn('[DevTools Persist] Fast init storage error:', chrome.runtime.lastError.message);
         // Still need to load settings for auto-tracking
         loadSettings();
         return;
@@ -367,7 +367,7 @@
     if (target.nodeType === Node.TEXT_NODE && target.parentElement) {
       const parent = target.parentElement;
       if (parent.id === '__devtools_persist_antiflash__') return true;
-      if (parent.hasAttribute('data-devtools-persist')) return true;
+      if (parent.hasAttribute && parent.hasAttribute('data-devtools-persist')) return true;
     }
     return false;
   }
@@ -602,33 +602,35 @@
 
     // 1. Stylesheets first — inject <style> elements immediately, no DOM wait needed
     for (const change of groups.stylesheet) {
-      try { applyStylesheet(change); applied++; } catch (e) { console.warn('[DevTools Persist] stylesheet replay failed:', e.message); }
+      try { applyStylesheet(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] stylesheet replay failed:', e.message); }
     }
 
-    // 2. Attributes + inline styles in parallel — independent per element
+    // 2. DOM structure: nodeInserted (Sequential, needed for attributes to apply on newly created nodes)
+    for (const change of groups.nodeInserted) {
+      try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] nodeInserted replay failed:', e.message); }
+    }
+
+    // 3. Attributes + inline styles in parallel — independent per element
     const attrAndStyleResults = await Promise.allSettled([
       ...groups.attribute.map(c => applySingleChange(c)),
       ...groups.inlineStyle.map(c => applySingleChange(c))
     ]);
     applied += attrAndStyleResults.filter(r => r.status === 'fulfilled').length;
 
-    // 3. Character data (text changes) in parallel — independent per node
+    // 4. Character data (text changes) in parallel — independent per node
     const textResults = await Promise.allSettled(
       groups.characterData.map(c => applySingleChange(c))
     );
     applied += textResults.filter(r => r.status === 'fulfilled').length;
 
-    // 4. DOM structure: nodeInserted then nodeRemoved — must be sequential to preserve order
-    for (const change of groups.nodeInserted) {
-      try { await applySingleChange(change); applied++; } catch (e) { console.warn('[DevTools Persist] nodeInserted replay failed:', e.message); }
-    }
+    // 5. DOM structure: nodeRemoved — must be sequential to preserve order
     for (const change of groups.nodeRemoved) {
-      try { await applySingleChange(change); applied++; } catch (e) { console.warn('[DevTools Persist] nodeRemoved replay failed:', e.message); }
+      try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] nodeRemoved replay failed:', e.message); }
     }
 
-    // 5. JS overrides last — sequential so they run in recorded order
+    // 6. JS overrides last — sequential so they run in recorded order
     for (const change of groups.jsOverride) {
-      try { await applySingleChange(change); applied++; } catch (e) { console.warn('[DevTools Persist] jsOverride replay failed:', e.message); }
+      try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] jsOverride replay failed:', e.message); }
     }
 
     log(`Replay complete: ${applied}/${deduplicated.length} changes applied`);
@@ -747,7 +749,7 @@
             // eslint-disable-next-line no-new-func
             new Function(change.code)();
           } catch (e) {
-            console.warn('[DevTools Persist] JS override failed:', e.message);
+            if (debugMode) console.warn('[DevTools Persist] JS override failed:', e.message);
           }
         }
         break;
@@ -780,6 +782,11 @@
           resolve(null); // element never appeared
         }
       });
+      if (!document.documentElement) {
+        // Fallback if somehow DOM is totally empty
+        setTimeout(() => waitForElement(selector, timeout).then(resolve), 50);
+        return;
+      }
       obs.observe(document.documentElement, { childList: true, subtree: true });
     });
   }

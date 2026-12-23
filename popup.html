@@ -4,214 +4,135 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DevTools Persist</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
 
-  <!-- ── Header ──────────────────────────────────────────────────────────── -->
   <header class="header">
-    <div class="header-left">
-      <div class="app-icon">
-        <!-- Layered stacks icon — symbolizes DOM layers -->
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-          <path d="M12 2L2 7l10 5 10-5-10-5z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="rgba(255,255,255,0.15)"/>
-          <path d="M2 12l10 5 10-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M2 17l10 5 10-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <div class="header-brand">
+      <div class="app-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3L3 7.5 12 12l9-4.5L12 3z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>
+          <path d="M3 12l9 4.5 9-4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M3 16.5L12 21l9-4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </div>
-      <div class="app-title">
-        <span class="app-name">DevTools Persist</span>
-        <span class="app-version">v2.0 · Inspect Element</span>
+      <div class="header-meta">
+        <h1 class="app-name">DevTools Persist</h1>
+        <span class="url-text" id="url-text" title="">Loading…</span>
       </div>
     </div>
-    <div class="status-badge" id="status-badge">
-      <span class="status-dot" id="status-dot"></span>
-      <span class="status-label" id="status-label">Inactive</span>
+
+    <div class="record-control">
+      <span class="status-label" id="status-label">Paused</span>
+      <label class="toggle-switch" aria-label="Record DevTools changes">
+        <input type="checkbox" id="track-toggle" />
+        <span class="toggle-track" aria-hidden="true"></span>
+      </label>
     </div>
   </header>
 
-  <!-- ── Page URL strip ──────────────────────────────────────────────────── -->
-  <div class="url-strip">
-    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" class="url-icon">
+  <div class="restricted-notice" id="restricted-notice" role="alert" hidden>
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/>
-      <path d="M8.56 2.75c4.37 6.03 6.02 9.42 8.03 17.72m2.54-15.38c-3.72 4.35-8.94 5.66-16.88 5.85m19.5 1.9c-3.5-.93-6.63-.82-8.94 0-2.58.92-5.01 2.86-7.44 6.32" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M12 8v4M12 16h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
     </svg>
-    <span class="url-text" id="url-text">Loading…</span>
+    <span id="restricted-text">Unavailable on internal browser pages</span>
   </div>
 
-  <!-- ── Restricted page notice ──────────────────────────────────────────── -->
-  <div class="restricted-notice" id="restricted-notice" style="display:none">
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-      <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/>
-      <path d="M12 8v4M12 16h.01" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
-    </svg>
-    <span>Not available on browser internal pages</span>
-  </div>
-
-  <!-- ── Main content ────────────────────────────────────────────────────── -->
   <main class="main" id="main-content">
 
-    <!-- Track toggle card -->
-    <div class="card">
-      <div class="card-row">
-        <div class="card-label-group">
-          <span class="card-label">Track Changes</span>
-          <span class="card-sublabel" id="track-sublabel">Monitor DOM &amp; CSS edits</span>
-        </div>
-        <label class="toggle-switch" id="toggle-wrap" aria-label="Toggle change tracking">
-          <input type="checkbox" id="track-toggle" />
-          <span class="toggle-knob"></span>
-        </label>
-      </div>
-    </div>
-
-    <!-- Stats row -->
-    <div class="stats-row">
-      <div class="stat-chip">
-        <span class="stat-value" id="stat-changes">0</span>
-        <span class="stat-key">Changes</span>
-      </div>
-      <div class="stat-divider"></div>
-      <div class="stat-chip">
-        <span class="stat-value" id="stat-size">0 B</span>
-        <span class="stat-key">Stored</span>
-      </div>
-      <div class="stat-divider"></div>
-      <div class="stat-chip">
-        <span class="stat-value" id="stat-status">—</span>
-        <span class="stat-key">State</span>
-      </div>
-    </div>
-
-    <!-- Action buttons -->
-    <div class="btn-row">
-      <button class="btn btn-primary" id="save-btn">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-          <path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <polyline points="17 21 17 13 7 13 7 21" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <polyline points="7 3 7 8 15 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <div class="actions-bar" id="actions-bar">
+      <button type="button" class="btn btn-primary" id="save-btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          <polyline points="17 21 17 13 7 13 7 21" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          <polyline points="7 3 7 8 15 8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        Save Snapshot
+        <span class="btn-label">Save Snapshot</span>
       </button>
-      <button class="btn btn-secondary" id="clear-btn">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-          <polyline points="3 6 5 6 21 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M19 6l-1 14H6L5 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M10 11v6M14 11v6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M9 6V4h6v2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        Clear All
-      </button>
+
+      <button type="button" class="btn btn-danger-ghost" id="clear-btn">Clear</button>
+
+      <div class="confirm-group" id="clear-confirm-group" hidden>
+        <button type="button" class="btn btn-danger" id="confirm-clear-btn">Confirm Clear</button>
+        <button type="button" class="btn btn-ghost" id="cancel-clear-btn">Cancel</button>
+      </div>
     </div>
 
-    <!-- Recorded changes section -->
-    <div class="section">
-      <div class="section-header">
-        <span class="section-title">Recorded Changes</span>
-        <button class="icon-btn" id="refresh-btn" title="Refresh list" aria-label="Refresh changes list">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-            <path d="M23 4v6h-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M1 20v-6h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
+    <section class="panel" aria-labelledby="changes-heading">
+      <div class="panel-header">
+        <h2 class="panel-title" id="changes-heading">Changes</h2>
+        <span class="panel-stats" aria-live="polite">
+          <span id="stat-changes">0</span> saved · <span id="stat-size">0 B</span>
+        </span>
       </div>
+
       <div class="changes-list" id="changes-list">
         <div class="empty-state" id="empty-state">
-          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" class="empty-icon">
-            <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            <polyline points="14 2 14 8 20 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            <line x1="16" y1="13" x2="8" y2="13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-            <line x1="16" y1="17" x2="8" y2="17" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-            <polyline points="10 9 9 9 8 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-          </svg>
-          <p>No changes recorded yet.<br/>Enable tracking and edit with DevTools.</p>
+          <p>No changes saved for this page.</p>
+          <p class="empty-hint">Turn on recording, then edit styles or DOM in DevTools.</p>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- Developer tools section -->
-    <div class="section">
-      <div class="section-header">
-        <span class="section-title">Developer</span>
-        <button class="icon-btn" id="dev-toggle-btn" title="Expand developer tools" aria-label="Toggle developer tools panel" aria-expanded="false">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" id="dev-chevron">
-            <polyline points="6 9 12 15 18 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-      </div>
+    <section class="panel">
+      <button
+        type="button"
+        class="panel-toggle"
+        id="dev-toggle-btn"
+        aria-expanded="false"
+        aria-controls="dev-panel"
+      >
+        <span class="panel-title">Tools</span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" id="dev-chevron" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
 
-      <div class="dev-panel" id="dev-panel" style="display:none">
-
-        <!-- JS Override input -->
-        <div class="dev-row">
-          <label class="dev-label" for="js-code">Inject JS Override</label>
+      <div class="dev-panel" id="dev-panel" hidden>
+        <div class="dev-field">
+          <label class="dev-label" for="js-code">JavaScript Override</label>
           <textarea
             class="dev-textarea"
             id="js-code"
-            placeholder="// Your JavaScript code here&#10;document.title = 'My Custom Title';"
+            placeholder="document.title = 'Custom Title';"
             spellcheck="false"
             autocorrect="off"
             autocapitalize="off"
           ></textarea>
-          <button class="btn btn-accent btn-sm" id="inject-js-btn">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
+          <button type="button" class="btn btn-secondary btn-sm" id="inject-js-btn">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <polyline points="16 18 22 12 16 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
               <polyline points="8 6 2 12 8 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            Inject &amp; Save
+            <span class="btn-label">Run &amp; Save</span>
           </button>
         </div>
 
-        <div class="dev-divider"></div>
+        <div class="dev-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="export-btn">Export JSON</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="import-btn">Import JSON</button>
+          <input type="file" id="import-file" accept=".json" hidden />
+        </div>
 
-        <!-- Debug mode toggle -->
-        <div class="card-row">
-          <span class="dev-label">Debug Logs</span>
-          <label class="toggle-switch toggle-sm" aria-label="Toggle debug mode">
+        <div class="dev-toggle-row">
+          <label class="dev-label" for="debug-toggle">Console Debug Logs</label>
+          <label class="toggle-switch toggle-sm" aria-label="Toggle console debug logs">
             <input type="checkbox" id="debug-toggle" />
-            <span class="toggle-knob"></span>
+            <span class="toggle-track" aria-hidden="true"></span>
           </label>
         </div>
-
-        <div class="dev-divider"></div>
-
-        <!-- Export / Import -->
-        <div class="dev-actions">
-          <button class="btn btn-outline btn-sm" id="export-btn">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
-              <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <polyline points="7 10 12 15 17 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <line x1="12" y1="15" x2="12" y2="3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-            </svg>
-            Export JSON
-          </button>
-          <button class="btn btn-outline btn-sm" id="import-btn">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none">
-              <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <polyline points="17 8 12 3 7 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <line x1="12" y1="3" x2="12" y2="15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-            </svg>
-            Import JSON
-          </button>
-          <input type="file" id="import-file" accept=".json" style="display:none" />
-        </div>
-
       </div>
-    </div>
+    </section>
 
   </main>
 
-  <!-- ── Toast notifications ────────────────────────────────────────────── -->
   <div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
 
-  <!-- ── Footer ────────────────────────────────────────────────────────── -->
   <footer class="footer">
-    <kbd class="kbd-badge">⌘⇧D</kbd>
-    <span class="footer-hint">to toggle · auto-replayed on reload</span>
+    <kbd class="kbd-badge" id="shortcut-kbd">⌘⇧D</kbd>
+    <span class="footer-hint">Toggle recording · Replayed automatically on reload</span>
   </footer>
 
   <script src="popup.js"></script>

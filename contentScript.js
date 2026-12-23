@@ -1,20 +1,17 @@
 /**
- * contentScript.js — Core Change Detection & Replay
+ * contentScript.js — Core Change Detection & Replay Engine
  *
  * CRITICAL ARCHITECTURE NOTES:
- * 1. This script runs at document_start — the DOM is not yet parsed when it executes.
- * 2. The anti-flash style MUST be injected synchronously before any async work.
- * 3. Message listener MUST be registered SYNCHRONOUSLY at top level (not inside async/await).
- * 4. Use IIFE guard to prevent double-injection.
- * 5. No dynamic require/import — all helpers defined inline.
- * 6. Return `true` from message handler only when response will be async.
- *
- * FLICKER FIX STRATEGY:
- * - At document_start, inject `visibility: hidden` on <html> immediately.
- * - This prevents any flash of original content while storage loads.
- * - Only hide if there are actual saved changes for this URL.
- * - Remove the hide style immediately after all changes are replayed.
- * - If no saved changes exist, the page renders normally with zero overhead.
+ * 1. Runs at document_start — DOM is parsed incrementally.
+ * 2. Anti-flash style is applied at earliest opportunity to prevent content flashing.
+ * 3. Message listener registered SYNCHRONOUSLY at top-level.
+ * 4. isReplaying flag suppresses self-mutation loops during change restoration.
+ * 5. waitForElement uses a single unified observer with strict setTimeout fallback to avoid hangs.
+ * 6. Dynamic URL normalization supports SPAs (pushState/replaceState/popstate).
+ * 7. Dual-layer CSS enforcement: applies inline style with !important AND injects a
+ *    high-priority <style id="__devtools_persist_overrides__"> with !important rules so
+ *    website JavaScript (e.g. layout scripts, React/Vue hydration) cannot revert styles.
+ * 8. Multi-stage lifecycle re-enforcement at document_start, DOMContentLoaded, and load.
  */
 
 (function () {
@@ -22,66 +19,145 @@
   if (window.__devtoolsPersistV2) return;
   window.__devtoolsPersistV2 = true;
 
-  // ─── Constants ────────────────────────────────────────────────────────────
+  // ─── Shared URL normalizer ────────────────────────────────────────────────
+  function normalizeUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    try {
+      const u = new URL(url);
+      u.hash = ''; // Strip hash fragment
+      if (u.protocol === 'file:') {
+        return u.href;
+      }
+      let pathname = u.pathname;
+      if (pathname.length > 1 && pathname.endsWith('/')) {
+        pathname = pathname.slice(0, -1);
+      }
+      return u.origin + pathname + (u.search || '');
+    } catch {
+      return url.split('#')[0];
+    }
+  }
+
+  // ─── Constants & Dynamic Scoping ──────────────────────────────────────────
   const PREFIX = 'devtools_persist_';
-  const PAGE_URL = window.location.origin + window.location.pathname + window.location.search;
-  const STORAGE_KEY = PREFIX + PAGE_URL;
+  let pageUrl = normalizeUrl(window.location.href);
+  let storageKey = PREFIX + pageUrl;
   const DEBOUNCE_MS = 300;
   const MAX_CHANGES = 500;
-  /**
-   * Maximum ms to wait for an element to appear during replay.
-   * Reduced from 4000ms to keep replay snappy; elements should appear quickly
-   * when replaying at document_start since we observe mutations.
-   */
-  const ELEMENT_WAIT_TIMEOUT = 2000;
+  const ELEMENT_WAIT_TIMEOUT = 1800;
 
   // ─── State ────────────────────────────────────────────────────────────────
   let isActive = false;
-  let changes = [];        // in-memory change list
-  let observer = null;     // MutationObserver instance
-  let styleObservers = []; // per-<style> observers
-  let pendingFlush = null; // debounce timer
+  let isReplaying = false;      // Guard against recording own mutations during replay
+  let changes = [];             // In-memory change list
+  const changeIndexByKey = new Map(); // O(1) deduplication index
+  let observer = null;          // MutationObserver instance
+  let styleObservers = [];      // Per-<style> observers
+  let pendingFlush = null;      // Debounce timer
+  let isSaving = false;         // Storage save mutex
+  let pendingSaveQueue = [];    // Queued { key, data, url, resolve, reject }
+  let isWaitingDomReady = false;
+  let reEnforceTimer = null;
   let debugMode = false;
+  let globalOverrideStyleEl = null; // High-priority persistent stylesheet
+  const DEBUG_STORAGE_KEY = PREFIX + 'debug';
+
+  // Single shared observer queue for pending element lookups
+  const pendingElementWaiters = new Set();
+  let elementWaitObserver = null;
 
   // ─── Logging ──────────────────────────────────────────────────────────────
   function log(...args) {
     if (debugMode) console.log('[DevTools Persist]', ...args);
   }
 
+  // ─── Data Validation ──────────────────────────────────────────────────────
+  function isValidChange(c) {
+    if (!c || typeof c !== 'object') return false;
+    const validTypes = ['characterData', 'attribute', 'inlineStyle', 'nodeInserted', 'nodeRemoved', 'stylesheet', 'jsOverride'];
+    if (!validTypes.includes(c.type)) return false;
+    if (c.type === 'characterData' && (!c.selector || typeof c.newValue !== 'string')) return false;
+    if (c.type === 'attribute' && (!c.selector || !c.attributeName)) return false;
+    if (c.type === 'inlineStyle' && (!c.selector || typeof c.cssText !== 'string')) return false;
+    if (c.type === 'nodeInserted' && (!c.parentSelector || typeof c.outerHTML !== 'string')) return false;
+    if (c.type === 'stylesheet' && typeof c.cssText !== 'string') return false;
+    if (c.type === 'jsOverride' && typeof c.code !== 'string') return false;
+    return true;
+  }
+
+  function safeQuerySelector(selector, root = document) {
+    if (!selector || typeof selector !== 'string') return null;
+    try {
+      return root.querySelector(selector);
+    } catch {
+      return null;
+    }
+  }
+
+  function isSafeSelector(selector) {
+    if (!selector || typeof selector !== 'string') return false;
+    if (/[{}]/.test(selector)) return false;
+    try {
+      document.createDocumentFragment().querySelector(selector);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function sanitizeImportedHtml(html) {
+    if (!html || typeof html !== 'string') return '';
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const blockedTags = template.content.querySelectorAll('script, iframe, object, embed, base, meta');
+    blockedTags.forEach(el => el.remove());
+
+    const allEls = template.content.querySelectorAll('*');
+    allEls.forEach(el => {
+      if (!el.attributes) return;
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value.trim().toLowerCase();
+        if (name.startsWith('on')) {
+          el.removeAttribute(attr.name);
+        } else if (
+          (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'formaction') &&
+          /^(javascript|vbscript):/i.test(val)
+        ) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    });
+    return template.innerHTML;
+  }
+
+  // ─── Badge Synchronization ────────────────────────────────────────────────
+  function syncBadge() {
+    chrome.runtime.sendMessage({
+      action: 'updateBadge',
+      isActive,
+      count: changes.length
+    }).catch(() => {});
+  }
+
   // ═══════════════════════════════════════════════════════════════════════════
   //  ANTI-FLASH ENGINE
-  //  Injected synchronously at document_start.
-  //  Hides the entire page until our replay finishes, then reveals it.
-  //  This guarantees ZERO visible flash of original content.
   // ═══════════════════════════════════════════════════════════════════════════
-
   let antiFlashStyle = null;
 
-  /**
-   * Hide the entire page instantly by injecting a visibility:hidden style.
-   * We target the root <html> element so it works even before <body> exists.
-   * The style element is tracked so we can remove it precisely after replay.
-   */
   function applyAntiFlash() {
-    if (antiFlashStyle) return; // already applied
+    if (antiFlashStyle) return;
+    const root = document.head || document.documentElement;
+    if (!root) return;
     antiFlashStyle = document.createElement('style');
     antiFlashStyle.id = '__devtools_persist_antiflash__';
-    // Use visibility:hidden (not display:none) to preserve layout and avoid
-    // triggering layout recalculations when we reveal the page.
     antiFlashStyle.textContent = 'html { visibility: hidden !important; }';
-    // At document_start, document.head may not exist yet — use documentElement as fallback.
-    (document.head || document.documentElement).appendChild(antiFlashStyle);
+    root.appendChild(antiFlashStyle);
     log('Anti-flash applied — page hidden');
   }
 
-  /**
-   * Reveal the page by removing the anti-flash style.
-   * Called immediately after replay is complete.
-   * A tiny requestAnimationFrame ensures the patched DOM is painted before reveal.
-   */
   function removeAntiFlash() {
     if (!antiFlashStyle) return;
-    // Use rAF so the browser paints the already-modified DOM before revealing.
     requestAnimationFrame(() => {
       if (antiFlashStyle && antiFlashStyle.parentNode) {
         antiFlashStyle.remove();
@@ -91,22 +167,108 @@
     });
   }
 
-  /**
-   * Safety net: if the page never loads (e.g., extension crashes mid-replay),
-   * ensure the page is always revealed within 3 seconds.
-   */
   function scheduleAntiFlashFallback() {
     setTimeout(() => {
       if (antiFlashStyle) {
-        console.warn('[DevTools Persist] Anti-flash safety timeout triggered — revealing page');
+        if (debugMode) console.warn('[DevTools Persist] Anti-flash safety timeout triggered — revealing page');
         antiFlashStyle.remove();
         antiFlashStyle = null;
       }
-    }, 3000);
+    }, 2500);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  MESSAGE LISTENER — MUST BE SYNCHRONOUS (top-level, before any await)
+  //  GLOBAL CSS OVERRIDES (DEFEATS WEBSITE JS & STYLESHEET RESETS)
+  // ═══════════════════════════════════════════════════════════════════════════
+  function splitCssDeclarations(cssText) {
+    const declarations = [];
+    let current = '';
+    let quote = null;
+    let parenDepth = 0;
+
+    for (let i = 0; i < cssText.length; i++) {
+      const ch = cssText[i];
+      if (quote) {
+        current += ch;
+        if (ch === quote && cssText[i - 1] !== '\\') {
+          quote = null;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        current += ch;
+      } else if (ch === '(') {
+        parenDepth++;
+        current += ch;
+      } else if (ch === ')') {
+        if (parenDepth > 0) parenDepth--;
+        current += ch;
+      } else if (ch === ';' && parenDepth === 0) {
+        if (current.trim()) declarations.push(current.trim());
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    if (current.trim()) declarations.push(current.trim());
+    return declarations;
+  }
+
+  function makeCssTextImportant(cssText) {
+    if (!cssText || typeof cssText !== 'string') return '';
+    return splitCssDeclarations(cssText)
+      .map(trimmed => {
+        if (/!important\s*$/i.test(trimmed)) return trimmed + ';';
+        return trimmed + ' !important;';
+      })
+      .join(' ');
+  }
+
+  function ensureGlobalOverrideStylesheet(changesList) {
+    const rules = [];
+    for (const c of changesList) {
+      if (c.type === 'inlineStyle' && c.selector && c.cssText && isSafeSelector(c.selector)) {
+        const importantCss = makeCssTextImportant(c.cssText);
+        if (importantCss) {
+          rules.push(`${c.selector} { ${importantCss} }`);
+        }
+      }
+    }
+
+    if (rules.length === 0) {
+      if (globalOverrideStyleEl && globalOverrideStyleEl.parentNode) {
+        globalOverrideStyleEl.remove();
+        globalOverrideStyleEl = null;
+      }
+      return;
+    }
+
+    const root = document.head || document.documentElement;
+    if (!root) return;
+
+    if (!globalOverrideStyleEl || !globalOverrideStyleEl.parentNode) {
+      globalOverrideStyleEl = document.createElement('style');
+      globalOverrideStyleEl.id = '__devtools_persist_overrides__';
+      globalOverrideStyleEl.setAttribute('data-devtools-persist', 'overrides');
+      root.appendChild(globalOverrideStyleEl);
+    }
+
+    globalOverrideStyleEl.textContent = rules.join('\n');
+    log('Global override stylesheet updated with', rules.length, 'rules');
+  }
+
+  function applyCssWithImportance(element, cssText) {
+    if (!element || !element.style || !cssText) return;
+    const dummy = document.createElement('div');
+    dummy.style.cssText = cssText;
+    for (let i = 0; i < dummy.style.length; i++) {
+      const prop = dummy.style[i];
+      const val = dummy.style.getPropertyValue(prop);
+      element.style.setProperty(prop, val, 'important');
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  MESSAGE LISTENER — SYNCHRONOUS TOP-LEVEL REGISTRATION
   // ═══════════════════════════════════════════════════════════════════════════
   chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
     switch (msg.action) {
@@ -114,9 +276,10 @@
         sendResponse({
           isActive,
           changesCount: changes.length,
-          url: PAGE_URL
+          url: pageUrl,
+          debugMode
         });
-        return false; // synchronous response
+        return false;
 
       case 'toggle':
         if (isActive) {
@@ -138,6 +301,24 @@
         return false;
 
       case 'saveSnapshot':
+        // 1. Process any pending mutation records from observer immediately (only if active)
+        if (isActive) {
+          if (observer) {
+            const pending = observer.takeRecords();
+            if (pending && pending.length > 0) {
+              onMutations(pending);
+            }
+          }
+
+          // 2. If nothing recorded yet, scan active inline styles on page
+          if (changes.length === 0) {
+            scanActiveInlineStyles();
+          }
+        }
+
+        // 3. Immediately update global override stylesheet with !important rules
+        ensureGlobalOverrideStylesheet(changes);
+
         saveToStorage().then(() => {
           sendResponse({ success: true, changesCount: changes.length });
         }).catch((err) => {
@@ -160,20 +341,36 @@
       case 'deleteChange':
         if (typeof msg.index === 'number' && changes[msg.index]) {
           changes.splice(msg.index, 1);
-          scheduleFlush();
-          sendResponse({ success: true });
-        } else {
-          sendResponse({ success: false, error: 'Invalid index' });
+          rebuildChangeIndex();
+          ensureGlobalOverrideStylesheet(changes);
+          saveToStorage()
+            .then(() => {
+              syncBadge();
+              sendResponse({ success: true, changesCount: changes.length });
+            })
+            .catch((err) => {
+              sendResponse({ success: false, error: err.message });
+            });
+          return true;
         }
+        sendResponse({ success: false, error: 'Invalid index' });
         return false;
 
       case 'setDebug':
         debugMode = !!msg.enabled;
-        sendResponse({ success: true, debugMode });
+        chrome.storage.local.set({ [DEBUG_STORAGE_KEY]: debugMode }, () => {
+          sendResponse({ success: true, debugMode });
+        });
+        return true;
+
+      case 'urlChanged':
+        if (msg.newUrl) {
+          handleUrlChange(msg.newUrl);
+        }
+        sendResponse({ success: true, url: pageUrl });
         return false;
 
       case 'injectJS':
-        // Safely inject custom JS (stored as jsOverride change)
         if (msg.code && typeof msg.code === 'string') {
           const override = {
             type: 'jsOverride',
@@ -182,34 +379,61 @@
             timestamp: Date.now(),
             label: msg.label || 'Custom Override'
           };
-          changes.push(override);
-          // Execute immediately
-          try {
-            // eslint-disable-next-line no-new-func
-            new Function(msg.code)();
-            scheduleFlush();
-            sendResponse({ success: true });
-          } catch (e) {
-            changes.pop();
-            sendResponse({ success: false, error: e.message });
-          }
+          executeScriptInPage(msg.code)
+            .then(() => {
+              // Persist explicit user JS override even when auto-tracking is OFF
+              upsertChange(override);
+              return saveToStorage();
+            })
+            .then(() => {
+              syncBadge();
+              sendResponse({ success: true, changesCount: changes.length });
+            })
+            .catch((e) => {
+              sendResponse({ success: false, error: e.message });
+            });
+          return true; // async
         } else {
           sendResponse({ success: false, error: 'No code provided' });
+          return false;
         }
-        return false;
 
       case 'exportChanges':
         sendResponse({
-          json: JSON.stringify({ url: PAGE_URL, exportedAt: Date.now(), changes }, null, 2)
+          json: JSON.stringify({ url: pageUrl, exportedAt: Date.now(), changes }, null, 2)
         });
         return false;
 
       case 'importChanges':
         try {
           const data = JSON.parse(msg.json);
-          if (!Array.isArray(data.changes)) throw new Error('Invalid format');
-          changes = data.changes.slice(0, MAX_CHANGES);
-          saveToStorage().then(() => sendResponse({ success: true, count: changes.length }));
+          if (!Array.isArray(data.changes)) throw new Error('Invalid format: changes array missing');
+          const valid = data.changes
+            .filter(isValidChange)
+            .filter(c => {
+              if (c.selector && !isSafeSelector(c.selector)) return false;
+              if (c.parentSelector && !isSafeSelector(c.parentSelector)) return false;
+              return true;
+            })
+            .map(c => c.type === 'nodeInserted'
+              ? { ...c, outerHTML: sanitizeImportedHtml(c.outerHTML) }
+              : c
+            );
+          if (valid.length === 0 && data.changes.length > 0) {
+            throw new Error('No valid change records found in JSON');
+          }
+          changes = valid.slice(0, MAX_CHANGES);
+          rebuildChangeIndex();
+          ensureGlobalOverrideStylesheet(changes);
+          saveToStorage()
+            .then(() => replayAll(changes))
+            .then(() => {
+              syncBadge();
+              sendResponse({ success: true, count: changes.length });
+            })
+            .catch((err) => {
+              sendResponse({ success: false, error: err.message });
+            });
         } catch (e) {
           sendResponse({ success: false, error: e.message });
         }
@@ -221,62 +445,141 @@
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  FAST-PATH INITIALIZATION
-  //  Runs immediately (synchronously) from storage before the DOM is ready.
-  //  This is the key to zero-flicker: we check storage once with a single call,
-  //  hide the page if we have changes, then replay them as fast as possible.
+  //  ACTIVE STYLE SCANNER (Captures edits even if tracking wasn't active yet)
   // ═══════════════════════════════════════════════════════════════════════════
+  function scanActiveInlineStyles() {
+    if (!isActive) return;
+    const styledElements = document.querySelectorAll('[style]');
+    styledElements.forEach(el => {
+      if (isOwnElement(el)) return;
+      const cssText = el.style.cssText;
+      if (cssText && cssText.trim()) {
+        const selector = generateSelector(el);
+        if (selector) {
+          recordChange({
+            type: 'inlineStyle',
+            selector,
+            cssText: cssText.trim(),
+            timestamp: Date.now()
+          });
+        }
+      }
+    });
+  }
 
-  /**
-   * Fast-path init: single storage read → hide if needed → replay → reveal.
-   * This runs synchronously via callback at document_start, giving us the
-   * earliest possible execution window.
-   */
+  function isOwnElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.hasAttribute && el.hasAttribute('data-devtools-persist')) return true;
+    if (el.id === '__devtools_persist_antiflash__' || el.id === '__devtools_persist_overrides__') return true;
+    return false;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  SPA URL CHANGE HANDLER
+  // ═══════════════════════════════════════════════════════════════════════════
+  function disconnectObservers() {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    styleObservers.forEach(o => o.disconnect());
+    styleObservers = [];
+  }
+
+  function handleUrlChange(newUrl) {
+    const normalized = normalizeUrl(newUrl);
+    if (!normalized || normalized === pageUrl) return;
+
+    log('URL change detected:', pageUrl, '->', normalized);
+
+    // 1. Immediately flush pending changes for the previous URL (captures old key/data)
+    flushImmediately();
+
+    // 2. Disconnect old route observers & timers cleanly
+    disconnectObservers();
+    clearTimeout(reEnforceTimer);
+    reEnforceTimer = null;
+
+    // 3. Switch URL state
+    pageUrl = normalized;
+    storageKey = PREFIX + pageUrl;
+
+    // 4. Clear current memory changes and rebuild index
+    changes = [];
+    changeIndexByKey.clear();
+    ensureGlobalOverrideStylesheet([]);
+
+    // 5. Run fast-init for the new route
+    fastInit();
+  }
+
+  window.addEventListener('popstate', () => handleUrlChange(window.location.href));
+  window.addEventListener('hashchange', () => handleUrlChange(window.location.href));
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  FAST-PATH INITIALIZATION
+  // ═══════════════════════════════════════════════════════════════════════════
   function fastInit() {
-    chrome.storage.local.get(STORAGE_KEY, (result) => {
+    chrome.storage.local.get([storageKey, DEBUG_STORAGE_KEY], (result) => {
       if (chrome.runtime.lastError) {
         if (debugMode) console.warn('[DevTools Persist] Fast init storage error:', chrome.runtime.lastError.message);
-        // Still need to load settings for auto-tracking
         loadSettings();
         return;
       }
 
-      const saved = result[STORAGE_KEY];
-      const hasSavedChanges = Array.isArray(saved) && saved.length > 0;
+      if (typeof result[DEBUG_STORAGE_KEY] === 'boolean') {
+        debugMode = result[DEBUG_STORAGE_KEY];
+      }
 
-      if (hasSavedChanges) {
-        // Apply anti-flash BEFORE replay — hides page immediately
+      const saved = result[storageKey];
+      const validSaved = Array.isArray(saved) ? saved.filter(isValidChange) : [];
+
+      if (validSaved.length > 0) {
         applyAntiFlash();
-        // Schedule safety fallback in case of any replay failure
         scheduleAntiFlashFallback();
 
-        changes = saved;
+        changes = validSaved;
+        rebuildChangeIndex();
         log(`Fast-path: replaying ${changes.length} saved changes`);
 
-        // Replay and then reveal — the await chain keeps anti-flash active throughout
+        // Apply global override stylesheet instantly at document_start
+        ensureGlobalOverrideStylesheet(changes);
+
         replayAll(changes).then(() => {
           removeAntiFlash();
           log('Replay complete — page revealed');
+          loadSettings();
+          syncBadge();
         }).catch((e) => {
           console.error('[DevTools Persist] Replay failed:', e);
-          removeAntiFlash(); // Always reveal on error
+          removeAntiFlash();
+          loadSettings();
+          syncBadge();
         });
+      } else {
+        changes = [];
+        changeIndexByKey.clear();
+        ensureGlobalOverrideStylesheet([]);
+        loadSettings();
+        syncBadge();
       }
-
-      // Restore auto-tracking state regardless of whether there were changes
-      loadSettings();
     });
   }
 
-  /**
-   * Load auto-tracking setting and start observer if it was active.
-   */
   function loadSettings() {
     const settingsKey = PREFIX + 'settings';
     chrome.storage.local.get(settingsKey, (result) => {
       const settings = (result && result[settingsKey]) || {};
-      if (settings[PAGE_URL] && settings[PAGE_URL].autoTrack) {
+      const pageSetting = settings[pageUrl];
+      // Bug 1 Fix: Recording must be OFF on first installation and remain OFF after
+      // browser restart or extension reload unless explicitly enabled by the user.
+      const shouldTrack = Boolean(pageSetting && pageSetting.autoTrack === true);
+      if (shouldTrack) {
         startTracking();
+      } else {
+        disconnectObservers();
+        isActive = false;
+        syncBadge();
       }
     });
   }
@@ -285,26 +588,32 @@
   //  CHANGE TRACKING
   // ═══════════════════════════════════════════════════════════════════════════
   function startTracking() {
-    if (observer) return; // already observing
     isActive = true;
 
-    // If DOM isn't ready yet (document_start), wait for it before observing.
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', () => {
+    if (!observer) {
+      if (document.readyState === 'loading') {
+        if (!isWaitingDomReady) {
+          isWaitingDomReady = true;
+          document.addEventListener('DOMContentLoaded', () => {
+            isWaitingDomReady = false;
+            if (!isActive) return;
+            _attachObserver();
+            observeStylesheets();
+          }, { once: true });
+        }
+      } else {
         _attachObserver();
         observeStylesheets();
-      }, { once: true });
-    } else {
-      _attachObserver();
-      observeStylesheets();
+      }
     }
 
     log('Tracking started');
     saveTrackingSetting(true);
+    syncBadge();
   }
 
   function _attachObserver() {
-    if (observer) return;
+    if (observer || !document.documentElement) return;
     observer = new MutationObserver(onMutations);
     observer.observe(document.documentElement, {
       childList: true,
@@ -317,31 +626,29 @@
   }
 
   function stopTracking() {
-    if (observer) {
-      observer.disconnect();
-      observer = null;
-    }
-    styleObservers.forEach(o => o.disconnect());
-    styleObservers = [];
+    disconnectObservers();
     isActive = false;
     log('Tracking stopped');
 
     saveTrackingSetting(false);
+    syncBadge();
   }
 
   function saveTrackingSetting(active) {
     const settingsKey = PREFIX + 'settings';
     chrome.storage.local.get(settingsKey, (result) => {
       const settings = (result && result[settingsKey]) || {};
-      settings[PAGE_URL] = { autoTrack: active };
+      settings[pageUrl] = { autoTrack: active };
       chrome.storage.local.set({ [settingsKey]: settings });
     });
   }
 
   // ─── MutationObserver callback ────────────────────────────────────────────
   function onMutations(mutationsList) {
+    // Bug 1 Fix: When OFF, no new changes may be captured or saved
+    if (!isActive || isReplaying) return;
+
     for (const mutation of mutationsList) {
-      // Ignore changes made by the extension itself (restored elements)
       if (isOwnMutation(mutation)) continue;
 
       if (mutation.type === 'characterData') {
@@ -356,17 +663,16 @@
   }
 
   function isOwnMutation(mutation) {
+    if (isReplaying) return true;
     const target = mutation.target;
-    // Skip our injected <style> tags and the anti-flash style
     if (target.nodeType === Node.ELEMENT_NODE) {
-      if (target.hasAttribute('data-devtools-persist')) return true;
+      if (target.hasAttribute && target.hasAttribute('data-devtools-persist')) return true;
       if (target.closest && target.closest('[data-devtools-persist]')) return true;
-      if (target.id === '__devtools_persist_antiflash__') return true;
+      if (target.id === '__devtools_persist_antiflash__' || target.id === '__devtools_persist_overrides__') return true;
     }
-    // Skip text node changes inside our own style elements
     if (target.nodeType === Node.TEXT_NODE && target.parentElement) {
       const parent = target.parentElement;
-      if (parent.id === '__devtools_persist_antiflash__') return true;
+      if (parent.id === '__devtools_persist_antiflash__' || parent.id === '__devtools_persist_overrides__') return true;
       if (parent.hasAttribute && parent.hasAttribute('data-devtools-persist')) return true;
     }
     return false;
@@ -378,38 +684,107 @@
     const selector = generateSelector(parent);
     if (!selector) return;
 
+    const textNodeIndex = Array.from(parent.childNodes).indexOf(mutation.target);
+
     const change = {
       type: 'characterData',
       selector,
+      textNodeIndex: textNodeIndex !== -1 ? textNodeIndex : 0,
       oldValue: mutation.oldValue,
       newValue: mutation.target.nodeValue,
       timestamp: Date.now()
     };
     recordChange(change);
-    log('Text changed:', selector, '->', change.newValue.slice(0, 50));
+    log('Text changed:', selector, '->', (change.newValue || '').slice(0, 50));
+  }
+
+  function parseStyleProperties(styleStr) {
+    const props = {};
+    if (!styleStr || typeof styleStr !== 'string') return props;
+    const parts = styleStr.split(';');
+    for (const p of parts) {
+      const idx = p.indexOf(':');
+      if (idx > -1) {
+        const key = p.slice(0, idx).trim().toLowerCase();
+        const val = p.slice(idx + 1).trim();
+        if (key && val) props[key] = val;
+      }
+    }
+    return props;
+  }
+
+  function diffStyles(oldStyleStr, newStyleStr) {
+    const oldProps = parseStyleProperties(oldStyleStr);
+    const newProps = parseStyleProperties(newStyleStr);
+    const changed = {};
+    let primaryProperty = null;
+    let primaryValue = null;
+
+    for (const [prop, val] of Object.entries(newProps)) {
+      if (oldProps[prop] !== val) {
+        changed[prop] = val;
+        if (!primaryProperty || prop === 'width') {
+          primaryProperty = prop;
+          primaryValue = val;
+        }
+      }
+    }
+
+    if (!primaryProperty && newProps.width) {
+      primaryProperty = 'width';
+      primaryValue = newProps.width;
+      changed.width = newProps.width;
+    }
+
+    return { properties: changed, primaryProperty, primaryValue };
   }
 
   function handleAttributeChange(mutation) {
     const el = mutation.target;
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
 
-    // Skip internal extension attributes
     if (mutation.attributeName === 'data-devtools-persist') return;
     if (mutation.attributeName === 'data-restored') return;
 
     const selector = generateSelector(el);
     if (!selector) return;
 
-    // For inline style attribute, capture full cssText
     if (mutation.attributeName === 'style') {
+      const oldStyleStr = mutation.oldValue || '';
+      const newStyleStr = el.style.cssText || el.getAttribute('style') || '';
+      const trimmedStyle = newStyleStr.trim();
+
+      if (!trimmedStyle) {
+        const change = {
+          type: 'inlineStyle',
+          selector,
+          cssText: '',
+          cleared: true,
+          property: null,
+          value: null,
+          properties: {},
+          timestamp: Date.now()
+        };
+        recordChange(change);
+        ensureGlobalOverrideStylesheet(changes);
+        log('Inline style cleared:', selector);
+        return;
+      }
+
+      const styleDiff = diffStyles(oldStyleStr, trimmedStyle);
       const change = {
         type: 'inlineStyle',
         selector,
-        cssText: el.style.cssText,
+        cssText: trimmedStyle,
+        property: styleDiff.primaryProperty || (trimmedStyle.includes('width') ? 'width' : null),
+        value: styleDiff.primaryValue || el.style.width || null,
+        properties: styleDiff.properties,
         timestamp: Date.now()
       };
       recordChange(change);
-      log('Inline style changed:', selector);
+      // Immediately enforce in global override stylesheet with !important
+      ensureGlobalOverrideStylesheet(changes);
+      log('Inline style changed:', selector, change.property, change.value);
     } else {
       const newValue = el.getAttribute(mutation.attributeName);
       const change = {
@@ -425,50 +800,127 @@
     }
   }
 
+  function countMatchingPrecedingSiblings(previousSibling, tagName, className, textSample) {
+    let count = 0;
+    let prev = previousSibling;
+    const targetClasses = className ? className.split(/\s+/).filter(Boolean) : [];
+    while (prev) {
+      if (prev.nodeType === Node.ELEMENT_NODE) {
+        const matchesTag = !tagName || (prev.tagName && prev.tagName.toLowerCase() === tagName);
+        let matchesClass = true;
+        if (targetClasses.length > 0) {
+          matchesClass = prev.classList
+            ? targetClasses.every(c => prev.classList.contains(c))
+            : ((prev.getAttribute && prev.getAttribute('class')) || '').trim() === className;
+        }
+        const matchesText = !textSample || (prev.textContent || '').includes(textSample);
+        if (matchesTag && matchesClass && matchesText) {
+          count++;
+        }
+      }
+      prev = prev.previousSibling;
+    }
+    return count;
+  }
+
   function handleChildListChange(mutation) {
-    // Track added nodes
-    mutation.addedNodes.forEach(node => {
+    const parentTarget = mutation.target;
+    const addedList = Array.from(mutation.addedNodes);
+    const removedList = Array.from(mutation.removedNodes);
+    const hasAddedText = addedList.some(n => n.nodeType === Node.TEXT_NODE);
+
+    // Track added nodes (elements and direct text nodes on element parents)
+    addedList.forEach(node => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (parentTarget && parentTarget.nodeType === Node.ELEMENT_NODE && !isOwnElement(parentTarget)) {
+          const parentSel = generateSelector(parentTarget);
+          if (!parentSel) return;
+          const textNodeIndex = Array.from(parentTarget.childNodes).indexOf(node);
+          recordChange({
+            type: 'characterData',
+            selector: parentSel,
+            textNodeIndex: textNodeIndex !== -1 ? textNodeIndex : 0,
+            oldValue: '',
+            newValue: node.nodeValue || '',
+            timestamp: Date.now()
+          });
+          log('Text node added:', parentSel);
+        }
+        return;
+      }
+
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.hasAttribute && node.hasAttribute('data-devtools-persist')) return;
-      // Skip our anti-flash element
-      if (node.id === '__devtools_persist_antiflash__') return;
+      if (node.id === '__devtools_persist_antiflash__' || node.id === '__devtools_persist_overrides__') return;
 
-      const parentSelector = generateSelector(mutation.target);
+      const parentSelector = generateSelector(parentTarget);
       const selector = generateSelector(node);
-      const siblings = Array.from(mutation.target.childNodes);
-      const nextSibling = mutation.nextSibling;
-      const nextSiblingIndex = nextSibling ? siblings.indexOf(nextSibling) : null;
+      const siblings = Array.from(parentTarget.childNodes);
+      const insertIndex = siblings.indexOf(node);
 
       const change = {
         type: 'nodeInserted',
         selector,
         parentSelector,
         outerHTML: node.outerHTML,
-        nextSiblingIndex,
+        insertIndex: insertIndex !== -1 ? insertIndex : null,
         timestamp: Date.now()
       };
       recordChange(change);
       log('Node inserted:', selector);
     });
 
-    // Track removed nodes
-    mutation.removedNodes.forEach(node => {
+    // Track removed nodes safely
+    removedList.forEach(node => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (!hasAddedText && parentTarget && parentTarget.nodeType === Node.ELEMENT_NODE && !isOwnElement(parentTarget)) {
+          if (parentTarget.textContent === '') {
+            const parentSel = generateSelector(parentTarget);
+            if (!parentSel) return;
+            recordChange({
+              type: 'characterData',
+              selector: parentSel,
+              textNodeIndex: 0,
+              oldValue: node.nodeValue || '',
+              newValue: '',
+              timestamp: Date.now()
+            });
+            log('Text node cleared:', parentSel);
+          }
+        }
+        return;
+      }
+
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       if (node.hasAttribute && node.hasAttribute('data-devtools-persist')) return;
-      if (node.id === '__devtools_persist_antiflash__') return;
+      if (node.id === '__devtools_persist_antiflash__' || node.id === '__devtools_persist_overrides__') return;
 
-      const parentSelector = generateSelector(mutation.target);
-      const selector = generateSelector(node); // might be null since removed
+      const parentSelector = generateSelector(parentTarget);
+      let selector = null;
+      if (node.id && typeof node.id === 'string' && node.id.trim()) {
+        try {
+          const esc = CSS.escape(node.id.trim());
+          selector = '#' + esc;
+        } catch {}
+      }
+
+      const tagName = node.tagName ? node.tagName.toLowerCase() : null;
+      const className = node.getAttribute ? (node.getAttribute('class') || '').trim() : '';
+      const textSample = (node.textContent || '').trim().slice(0, 80);
+      const childIndex = countMatchingPrecedingSiblings(mutation.previousSibling, tagName, className, textSample);
 
       const change = {
         type: 'nodeRemoved',
         selector,
         parentSelector,
-        outerHTML: node.outerHTML,
+        tagName,
+        className: className || null,
+        textSample,
+        childIndex,
         timestamp: Date.now()
       };
       recordChange(change);
-      log('Node removed:', selector || '(unknown)');
+      log('Node removed:', selector || `${change.tagName} from ${parentSelector}`);
     });
   }
 
@@ -477,13 +929,15 @@
     const styles = document.querySelectorAll('style');
     styles.forEach((styleEl, idx) => {
       if (styleEl.hasAttribute('data-devtools-persist')) return;
-      if (styleEl.id === '__devtools_persist_antiflash__') return;
-      watchStyleElement(styleEl, `sheet_${idx}`);
+      if (styleEl.id === '__devtools_persist_antiflash__' || styleEl.id === '__devtools_persist_overrides__') return;
+      const styleId = styleEl.id ? `id_${styleEl.id}` : `sheet_${idx}`;
+      watchStyleElement(styleEl, styleId);
     });
   }
 
   function watchStyleElement(styleEl, styleId) {
     const obs = new MutationObserver(() => {
+      if (!isActive || isReplaying) return;
       const change = {
         type: 'stylesheet',
         styleId,
@@ -498,163 +952,293 @@
     styleObservers.push(obs);
   }
 
-  // ─── Change recording ─────────────────────────────────────────────────────
-  function recordChange(change) {
-    // Deduplicate: for attribute/style/text, replace previous same-key entry
-    let key = null;
+  // ─── Change recording with O(1) deduplication ────────────────────────────
+  function getChangeKey(change) {
     if (change.type === 'attribute') {
-      key = `attr:${change.selector}:${change.attributeName}`;
+      return `attr:${change.selector}:${change.attributeName}`;
     } else if (change.type === 'inlineStyle') {
-      key = `style:${change.selector}`;
+      return `style:${change.selector}`;
     } else if (change.type === 'characterData') {
-      key = `text:${change.selector}:${change.oldValue}`;
+      return `text:${change.selector}:${change.textNodeIndex ?? 0}`;
     } else if (change.type === 'stylesheet') {
-      key = `sheet:${change.styleId}`;
+      return `sheet:${change.styleId || 'default'}`;
+    } else if (change.type === 'jsOverride') {
+      return `js:${change.code}`;
     }
+    return null;
+  }
 
-    if (key) {
-      const idx = changes.findIndex(c => {
-        if (c.type !== change.type) return false;
-        if (change.type === 'attribute') return c.selector === change.selector && c.attributeName === change.attributeName;
-        if (change.type === 'inlineStyle') return c.selector === change.selector;
-        if (change.type === 'characterData') return c.selector === change.selector && c.oldValue === change.oldValue;
-        if (change.type === 'stylesheet') return c.styleId === change.styleId;
-        return false;
-      });
-      if (idx !== -1) {
-        changes[idx] = change;
+  function upsertChange(change) {
+    const key = getChangeKey(change);
+    if (key && changeIndexByKey.has(key)) {
+      const existingIdx = changeIndexByKey.get(key);
+      if (existingIdx < changes.length && getChangeKey(changes[existingIdx]) === key) {
+        changes[existingIdx] = change;
         return;
       }
     }
 
     changes.push(change);
-    if (changes.length > MAX_CHANGES) changes.shift();
+    if (key) {
+      changeIndexByKey.set(key, changes.length - 1);
+    }
+
+    if (changes.length > MAX_CHANGES) {
+      changes.shift();
+      rebuildChangeIndex();
+    }
   }
 
-  // ─── Debounced storage flush ──────────────────────────────────────────────
+  function recordChange(change) {
+    if (!isActive || isReplaying) return;
+    upsertChange(change);
+  }
+
+  function rebuildChangeIndex() {
+    changeIndexByKey.clear();
+    for (let i = 0; i < changes.length; i++) {
+      const key = getChangeKey(changes[i]);
+      if (key) {
+        changeIndexByKey.set(key, i);
+      }
+    }
+  }
+
+  // ─── Storage Layer with Debouncing & Flush Handlers ───────────────────────
   function scheduleFlush() {
     clearTimeout(pendingFlush);
-    pendingFlush = setTimeout(saveToStorage, DEBOUNCE_MS);
+    pendingFlush = setTimeout(() => {
+      pendingFlush = null;
+      saveToStorage();
+    }, DEBOUNCE_MS);
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
-  //  STORAGE LAYER
-  // ═══════════════════════════════════════════════════════════════════════════
-  function saveToStorage() {
+  function flushImmediately() {
+    if (observer && isActive) {
+      const pending = observer.takeRecords();
+      if (pending && pending.length > 0) {
+        onMutations(pending);
+      }
+    }
+    if (pendingFlush) {
+      clearTimeout(pendingFlush);
+      pendingFlush = null;
+      saveToStorage();
+    }
+  }
+
+  window.addEventListener('beforeunload', flushImmediately);
+  window.addEventListener('pagehide', flushImmediately);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushImmediately();
+    }
+  });
+
+  function saveToStorage(targetKey = storageKey, targetChanges = changes.slice(0, MAX_CHANGES), targetUrl = pageUrl) {
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [STORAGE_KEY]: changes }, () => {
-        if (chrome.runtime.lastError) {
-          console.error('[DevTools Persist] Save failed:', chrome.runtime.lastError.message);
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        log(`Saved ${changes.length} changes`);
-        resolve();
-      });
+      const last = pendingSaveQueue[pendingSaveQueue.length - 1];
+      if (last && last.key === targetKey) {
+        last.data = targetChanges;
+        last.url = targetUrl;
+        last.resolvers.push({ resolve, reject });
+      } else {
+        pendingSaveQueue.push({
+          key: targetKey,
+          data: targetChanges,
+          url: targetUrl,
+          resolvers: [{ resolve, reject }]
+        });
+      }
+      if (isSaving) return;
+
+      processSaveQueue();
+    });
+  }
+
+  function processSaveQueue() {
+    if (pendingSaveQueue.length === 0) {
+      isSaving = false;
+      return;
+    }
+
+    isSaving = true;
+    const item = pendingSaveQueue.shift();
+
+    chrome.storage.local.set({ [item.key]: item.data }, () => {
+      const err = chrome.runtime.lastError;
+      if (err) {
+        log('Save failed:', err.message);
+        item.resolvers.forEach(r => r.reject(new Error(err.message)));
+      } else {
+        log(`Saved ${item.data.length} changes for ${item.url}`);
+        item.resolvers.forEach(r => r.resolve());
+      }
+
+      isSaving = false;
+      if (pendingSaveQueue.length > 0) {
+        processSaveQueue();
+      }
     });
   }
 
   async function clearAllChanges() {
+    clearTimeout(pendingFlush);
+    pendingFlush = null;
     changes = [];
-    return new Promise((resolve) => {
-      chrome.storage.local.remove(STORAGE_KEY, () => {
+    changeIndexByKey.clear();
+    ensureGlobalOverrideStylesheet([]);
+    document.querySelectorAll('style[data-devtools-persist]').forEach(el => el.remove());
+    return new Promise((resolve, reject) => {
+      chrome.storage.local.remove(storageKey, () => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
         log('Changes cleared');
+        syncBadge();
         resolve();
       });
     });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  OPTIMIZED REPLAY ENGINE
-  //  Key performance improvements over the original:
-  //  1. Stylesheets applied instantly (no element waiting needed)
-  //  2. Attribute + inlineStyle changes batched with Promise.all (parallel)
-  //  3. characterData applied in parallel
-  //  4. Only nodeInserted/nodeRemoved are sequential (order matters for DOM)
-  //  5. JS overrides run last, in sequence
+  //  REPLAY ENGINE (WITH MULTI-STAGE RE-ENFORCEMENT)
   // ═══════════════════════════════════════════════════════════════════════════
-
   async function replayAll(savedChanges) {
     if (!Array.isArray(savedChanges) || savedChanges.length === 0) return 0;
 
-    // Deduplicate first — keep only last change per logical key
-    const deduplicated = deduplicateChanges(savedChanges);
-    log(`Replaying ${deduplicated.length} unique changes (from ${savedChanges.length} recorded)`);
+    isReplaying = true;
+    try {
+      const deduplicated = deduplicateChanges(savedChanges);
+      log(`Replaying ${deduplicated.length} unique changes (from ${savedChanges.length} recorded)`);
 
-    // Group by type for optimized batching
-    const groups = {
-      stylesheet:    [],
-      attribute:     [],
-      inlineStyle:   [],
-      characterData: [],
-      nodeInserted:  [],
-      nodeRemoved:   [],
-      jsOverride:    []
-    };
+      // 1. Immediately inject global CSS overrides with !important declarations
+      ensureGlobalOverrideStylesheet(deduplicated);
 
-    for (const change of deduplicated) {
-      if (groups[change.type]) {
-        groups[change.type].push(change);
+      const groups = {
+        stylesheet:    [],
+        nodeInserted:  [],
+        attribute:     [],
+        inlineStyle:   [],
+        characterData: [],
+        nodeRemoved:   [],
+        jsOverride:    []
+      };
+
+      for (const change of deduplicated) {
+        if (groups[change.type]) {
+          groups[change.type].push(change);
+        }
       }
+
+      let applied = 0;
+
+      // 2. Stylesheets first — inject <style> elements immediately
+      for (const change of groups.stylesheet) {
+        try { applyStylesheet(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] stylesheet replay failed:', e.message); }
+      }
+
+      // 3. DOM structure: nodeInserted (Sequential, needed before attributes/styles apply)
+      for (const change of groups.nodeInserted) {
+        try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] nodeInserted replay failed:', e.message); }
+      }
+
+      // 4. Attributes + inline styles in parallel
+      const attrAndStyleResults = await Promise.allSettled([
+        ...groups.attribute.map(c => applySingleChange(c)),
+        ...groups.inlineStyle.map(c => applySingleChange(c))
+      ]);
+      applied += attrAndStyleResults.filter(r => r.status === 'fulfilled').length;
+
+      // 5. Character data (text changes) in parallel
+      const textResults = await Promise.allSettled(
+        groups.characterData.map(c => applySingleChange(c))
+      );
+      applied += textResults.filter(r => r.status === 'fulfilled').length;
+
+      // 6. DOM structure: nodeRemoved (Sequential)
+      for (const change of groups.nodeRemoved) {
+        try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] nodeRemoved replay failed:', e.message); }
+      }
+
+      // 7. JS overrides last
+      for (const change of groups.jsOverride) {
+        try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] jsOverride replay failed:', e.message); }
+      }
+
+      log(`Replay complete: ${applied}/${deduplicated.length} changes applied`);
+      clearTimeout(reEnforceTimer);
+      reEnforceTimer = setTimeout(reEnforceSavedChanges, 1000);
+      return applied;
+    } finally {
+      isReplaying = false;
     }
-
-    let applied = 0;
-
-    // 1. Stylesheets first — inject <style> elements immediately, no DOM wait needed
-    for (const change of groups.stylesheet) {
-      try { applyStylesheet(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] stylesheet replay failed:', e.message); }
-    }
-
-    // 2. DOM structure: nodeInserted (Sequential, needed for attributes to apply on newly created nodes)
-    for (const change of groups.nodeInserted) {
-      try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] nodeInserted replay failed:', e.message); }
-    }
-
-    // 3. Attributes + inline styles in parallel — independent per element
-    const attrAndStyleResults = await Promise.allSettled([
-      ...groups.attribute.map(c => applySingleChange(c)),
-      ...groups.inlineStyle.map(c => applySingleChange(c))
-    ]);
-    applied += attrAndStyleResults.filter(r => r.status === 'fulfilled').length;
-
-    // 4. Character data (text changes) in parallel — independent per node
-    const textResults = await Promise.allSettled(
-      groups.characterData.map(c => applySingleChange(c))
-    );
-    applied += textResults.filter(r => r.status === 'fulfilled').length;
-
-    // 5. DOM structure: nodeRemoved — must be sequential to preserve order
-    for (const change of groups.nodeRemoved) {
-      try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] nodeRemoved replay failed:', e.message); }
-    }
-
-    // 6. JS overrides last — sequential so they run in recorded order
-    for (const change of groups.jsOverride) {
-      try { await applySingleChange(change); applied++; } catch (e) { if (debugMode) console.warn('[DevTools Persist] jsOverride replay failed:', e.message); }
-    }
-
-    log(`Replay complete: ${applied}/${deduplicated.length} changes applied`);
-    return applied;
   }
 
-  /**
-   * Deduplicate changes — for keyed types, keep only the last one.
-   */
+  // ─── Multi-Stage Lifecycle Re-enforcement ─────────────────────────────────
+  // Defeats late-running website layout scripts, jQuery, or React hydration
+  function reEnforceSavedChanges() {
+    if (changes.length === 0) return;
+    isReplaying = true;
+    try {
+      ensureGlobalOverrideStylesheet(changes);
+
+      for (const change of changes) {
+        if (change.type === 'inlineStyle') {
+          const el = safeQuerySelector(change.selector);
+          if (el) {
+            if (change.cleared || change.cssText === '') {
+              el.removeAttribute('style');
+              continue;
+            }
+            if (change.property && change.value) {
+              const cleanVal = String(change.value).replace(/!important/i, '').trim();
+              el.style.setProperty(change.property, cleanVal, 'important');
+            }
+            if (change.properties && typeof change.properties === 'object') {
+              for (const [p, v] of Object.entries(change.properties)) {
+                el.style.setProperty(p, String(v).replace(/!important/i, '').trim(), 'important');
+              }
+            }
+            if (change.cssText) {
+              applyCssWithImportance(el, change.cssText);
+            }
+          }
+        } else if (change.type === 'attribute') {
+          const el = safeQuerySelector(change.selector);
+          if (el && el.getAttribute(change.attributeName) !== change.newValue) {
+            if (change.newValue === null || change.newValue === undefined) {
+              el.removeAttribute(change.attributeName);
+            } else {
+              el.setAttribute(change.attributeName, change.newValue);
+            }
+          }
+        } else if (change.type === 'characterData') {
+          const el = safeQuerySelector(change.selector);
+          if (el) {
+            const childNodes = Array.from(el.childNodes);
+            if (typeof change.textNodeIndex === 'number' && childNodes[change.textNodeIndex]?.nodeType === Node.TEXT_NODE) {
+              if (childNodes[change.textNodeIndex].nodeValue !== change.newValue) {
+                childNodes[change.textNodeIndex].nodeValue = change.newValue;
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      isReplaying = false;
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', reEnforceSavedChanges);
+  window.addEventListener('load', reEnforceSavedChanges);
+
   function deduplicateChanges(changesArr) {
     const seen = new Map();
     for (const change of changesArr) {
-      let key;
-      if (change.type === 'attribute') {
-        key = `attr:${change.selector}:${change.attributeName}`;
-      } else if (change.type === 'inlineStyle') {
-        key = `style:${change.selector}`;
-      } else if (change.type === 'characterData') {
-        key = `text:${change.selector}:${change.oldValue}`;
-      } else if (change.type === 'stylesheet') {
-        key = `sheet:${change.styleId}`;
-      } else if (change.type === 'jsOverride') {
-        key = `js:${change.code}`;
-      } else {
+      let key = getChangeKey(change);
+      if (!key) {
         // nodeInserted / nodeRemoved: keep all (order matters)
         key = `${change.type}:${Date.now()}:${Math.random()}`;
       }
@@ -663,19 +1247,76 @@
     return Array.from(seen.values());
   }
 
-  /**
-   * Apply a stylesheet change — no element-waiting needed, directly inject.
-   */
   function applyStylesheet(change) {
-    let styleEl = document.querySelector(`style[data-devtools-persist="${change.styleId}"]`);
+    const escapedId = CSS.escape(String(change.styleId || 'default'));
+    let styleEl = null;
+
+    if (typeof change.styleId === 'string' && change.styleId.startsWith('id_')) {
+      const domId = change.styleId.slice(3);
+      styleEl = safeQuerySelector('#' + CSS.escape(domId));
+    }
     if (!styleEl) {
+      styleEl = safeQuerySelector(`style[data-devtools-persist="${escapedId}"]`);
+    }
+    if (!styleEl) {
+      const root = document.head || document.documentElement;
+      if (!root) return;
       styleEl = document.createElement('style');
-      styleEl.setAttribute('data-devtools-persist', change.styleId);
-      // At document_start, head may not exist yet — use documentElement as fallback
-      (document.head || document.documentElement).appendChild(styleEl);
+      styleEl.setAttribute('data-devtools-persist', String(change.styleId || 'default'));
+      root.appendChild(styleEl);
     }
     styleEl.textContent = change.cssText;
     log('Applied stylesheet:', change.styleId);
+  }
+
+  function executeScriptInPage(code) {
+    return new Promise((resolve, reject) => {
+      const root = document.head || document.documentElement;
+      if (!root) {
+        reject(new Error('Document root is not ready'));
+        return;
+      }
+
+      let cspError = null;
+      let execError = null;
+
+      function onCsp(e) {
+        if (
+          e &&
+          e.blockedURI === 'inline' &&
+          typeof e.violatedDirective === 'string' &&
+          e.violatedDirective.startsWith('script-src')
+        ) {
+          cspError = new Error('Blocked by page Content-Security-Policy (script-src)');
+        }
+      }
+
+      function onWindowError(e) {
+        execError = (e && e.error) || new Error((e && e.message) || 'Script execution error');
+      }
+
+      document.addEventListener('securitypolicyviolation', onCsp);
+      window.addEventListener('error', onWindowError);
+
+      const script = document.createElement('script');
+      script.textContent = code;
+      script.setAttribute('data-devtools-persist', 'override');
+      try {
+        root.appendChild(script);
+      } catch (e) {
+        execError = e;
+      } finally {
+        script.remove();
+      }
+
+      setTimeout(() => {
+        document.removeEventListener('securitypolicyviolation', onCsp);
+        window.removeEventListener('error', onWindowError);
+        if (cspError) reject(cspError);
+        else if (execError) reject(execError);
+        else resolve();
+      }, 0);
+    });
   }
 
   async function applySingleChange(change) {
@@ -683,12 +1324,22 @@
       case 'characterData': {
         const el = await waitForElement(change.selector, ELEMENT_WAIT_TIMEOUT);
         if (!el) { log('Could not find element for characterData:', change.selector); return; }
-        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-        let node;
-        while ((node = walker.nextNode())) {
-          if (node.nodeValue === change.oldValue || node.nodeValue === change.newValue) {
-            node.nodeValue = change.newValue;
-            break;
+        const childNodes = Array.from(el.childNodes);
+        if (typeof change.textNodeIndex === 'number' && childNodes[change.textNodeIndex]?.nodeType === Node.TEXT_NODE) {
+          childNodes[change.textNodeIndex].nodeValue = change.newValue;
+        } else {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let node;
+          let matched = false;
+          while ((node = walker.nextNode())) {
+            if (node.nodeValue === change.oldValue || node.nodeValue === change.newValue) {
+              node.nodeValue = change.newValue;
+              matched = true;
+              break;
+            }
+          }
+          if (!matched && el.childNodes.length === 0 && change.newValue !== '') {
+            el.appendChild(document.createTextNode(change.newValue));
           }
         }
         break;
@@ -708,22 +1359,58 @@
       case 'inlineStyle': {
         const el = await waitForElement(change.selector, ELEMENT_WAIT_TIMEOUT);
         if (!el) { log('Could not find element for inlineStyle:', change.selector); return; }
-        el.style.cssText = change.cssText;
+        if (change.cleared || change.cssText === '') {
+          el.removeAttribute('style');
+          break;
+        }
+        if (change.property && change.value) {
+          const cleanVal = String(change.value).replace(/!important/i, '').trim();
+          el.style.setProperty(change.property, cleanVal, 'important');
+        }
+        if (change.properties && typeof change.properties === 'object') {
+          for (const [p, v] of Object.entries(change.properties)) {
+            el.style.setProperty(p, String(v).replace(/!important/i, '').trim(), 'important');
+          }
+        }
+        if (change.cssText) {
+          applyCssWithImportance(el, change.cssText);
+        }
         break;
       }
 
       case 'nodeInserted': {
         const parent = await waitForElement(change.parentSelector, ELEMENT_WAIT_TIMEOUT);
         if (!parent) { log('Could not find parent for nodeInserted:', change.parentSelector); return; }
-        // Idempotency: don't insert if already present
-        if (change.selector && document.querySelector(change.selector)) return;
-        const tmp = document.createElement('div');
-        tmp.innerHTML = change.outerHTML;
-        const newNode = tmp.firstChild;
+
+        const template = document.createElement('template');
+        template.innerHTML = change.outerHTML || '';
+        const newNode = template.content.firstElementChild || template.content.firstChild;
         if (!newNode) return;
+
+        if (newNode.setAttribute) {
+          newNode.setAttribute('data-devtools-persist', 'restored');
+        }
+
+        if (newNode.id) {
+          const existing = document.getElementById(newNode.id);
+          if (existing && existing.parentNode === parent) return;
+        } else if (newNode.nodeType === Node.ELEMENT_NODE) {
+          const alreadyRestored = Array.from(parent.children).some(child =>
+            child.getAttribute &&
+            child.getAttribute('data-devtools-persist') === 'restored' &&
+            child.tagName === newNode.tagName &&
+            child.textContent === newNode.textContent
+          );
+          if (alreadyRestored) return;
+        }
+
         const siblings = Array.from(parent.childNodes);
-        if (change.nextSiblingIndex != null && siblings[change.nextSiblingIndex]) {
-          parent.insertBefore(newNode, siblings[change.nextSiblingIndex]);
+        const targetIndex = typeof change.insertIndex === 'number'
+          ? change.insertIndex
+          : (typeof change.nextSiblingIndex === 'number' ? change.nextSiblingIndex : null);
+
+        if (targetIndex !== null && targetIndex >= 0 && targetIndex < siblings.length) {
+          parent.insertBefore(newNode, siblings[targetIndex]);
         } else {
           parent.appendChild(newNode);
         }
@@ -731,9 +1418,34 @@
       }
 
       case 'nodeRemoved': {
-        if (change.selector) {
-          const el = document.querySelector(change.selector);
+        if (change.selector && change.selector.startsWith('#')) {
+          const el = safeQuerySelector(change.selector);
           if (el) el.remove();
+        } else if (change.parentSelector) {
+          const parent = await waitForElement(change.parentSelector, ELEMENT_WAIT_TIMEOUT);
+          if (!parent) break;
+
+          const targetClasses = change.className ? change.className.split(/\s+/).filter(Boolean) : [];
+          const candidates = Array.from(parent.children).filter(child => {
+            if (change.tagName && child.tagName.toLowerCase() !== change.tagName) return false;
+            if (targetClasses.length > 0) {
+              const hasAllClasses = child.classList
+                ? targetClasses.every(c => child.classList.contains(c))
+                : ((child.getAttribute && child.getAttribute('class')) || '').trim() === change.className;
+              if (!hasAllClasses) return false;
+            }
+            if (change.textSample && !(child.textContent || '').includes(change.textSample)) return false;
+            return true;
+          });
+
+          if (candidates.length === 1) {
+            candidates[0].remove();
+          } else if (candidates.length > 1 && typeof change.childIndex === 'number' && candidates[change.childIndex]) {
+            candidates[change.childIndex].remove();
+          } else if (change.selector && !['div', 'p', 'span', 'li', 'a', 'section', 'header', 'footer'].includes(change.selector.toLowerCase())) {
+            const el = safeQuerySelector(change.selector, parent);
+            if (el && el !== document.body && el !== document.documentElement) el.remove();
+          }
         }
         break;
       }
@@ -746,8 +1458,7 @@
       case 'jsOverride': {
         if (change.enabled !== false) {
           try {
-            // eslint-disable-next-line no-new-func
-            new Function(change.code)();
+            await executeScriptInPage(change.code);
           } catch (e) {
             if (debugMode) console.warn('[DevTools Persist] JS override failed:', e.message);
           }
@@ -757,53 +1468,77 @@
     }
   }
 
-  /**
-   * Wait for an element matching `selector` to appear in DOM.
-   * At document_start, elements haven't been parsed yet — we use MutationObserver
-   * to efficiently detect when they appear without polling.
-   * The observer fires as the parser adds each element to the DOM.
-   */
-  function waitForElement(selector, timeout) {
-    return new Promise((resolve) => {
-      if (!selector) return resolve(null);
+  // ─── High-performance Unified waitForElement ─────────────────────────────
+  function checkPendingElementWaiters() {
+    if (pendingElementWaiters.size === 0) {
+      if (elementWaitObserver) {
+        elementWaitObserver.disconnect();
+        elementWaitObserver = null;
+      }
+      return;
+    }
 
-      // Immediate check — might already exist if DOM is partially built
-      const existing = document.querySelector(selector);
+    for (const waiter of Array.from(pendingElementWaiters)) {
+      const el = safeQuerySelector(waiter.selector);
+      if (el) {
+        waiter.cleanup();
+        waiter.resolve(el);
+      }
+    }
+
+    if (pendingElementWaiters.size === 0 && elementWaitObserver) {
+      elementWaitObserver.disconnect();
+      elementWaitObserver = null;
+    }
+  }
+
+  function waitForElement(selector, timeout = ELEMENT_WAIT_TIMEOUT) {
+    return new Promise((resolve) => {
+      if (!selector || typeof selector !== 'string') return resolve(null);
+
+      // Fast check if element already exists
+      const existing = safeQuerySelector(selector);
       if (existing) return resolve(existing);
 
-      const start = Date.now();
-      const obs = new MutationObserver(() => {
-        const found = document.querySelector(selector);
-        if (found) {
-          obs.disconnect();
-          resolve(found);
-        } else if (Date.now() - start > timeout) {
-          obs.disconnect();
-          resolve(null); // element never appeared
-        }
-      });
-      if (!document.documentElement) {
-        // Fallback if somehow DOM is totally empty
-        setTimeout(() => waitForElement(selector, timeout).then(resolve), 50);
-        return;
+      // Register waiter
+      const waiter = { selector, resolve, cleanup: null };
+
+      // STRICT TIMEOUT: Guarantee resolution even if page never mutates
+      const timer = setTimeout(() => {
+        waiter.cleanup();
+        resolve(null);
+      }, timeout);
+
+      waiter.cleanup = () => {
+        clearTimeout(timer);
+        pendingElementWaiters.delete(waiter);
+      };
+
+      pendingElementWaiters.add(waiter);
+
+      // Ensure single shared observer is observing
+      if (!elementWaitObserver && document.documentElement) {
+        elementWaitObserver = new MutationObserver(() => {
+          checkPendingElementWaiters();
+        });
+        elementWaitObserver.observe(document.documentElement, { childList: true, subtree: true });
       }
-      obs.observe(document.documentElement, { childList: true, subtree: true });
     });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  SELECTOR GENERATION
+  //  SELECTOR GENERATION (ROBUST AGAINST SIBLING SHIFTS AND ANCESTOR IDs)
   // ═══════════════════════════════════════════════════════════════════════════
   function generateSelector(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return null;
     if (element === document.body) return 'body';
     if (element === document.documentElement) return 'html';
 
-    // Unique ID shortcut
-    if (element.id) {
+    // 1. Direct unique ID
+    if (element.id && typeof element.id === 'string' && element.id.trim()) {
       try {
-        const escaped = CSS.escape(element.id);
-        if (document.querySelectorAll('#' + escaped).length === 1) {
+        const escaped = CSS.escape(element.id.trim());
+        if (document.querySelectorAll('#' + escaped).length === 1 && document.querySelector('#' + escaped) === element) {
           return '#' + escaped;
         }
       } catch { /* ignore */ }
@@ -815,23 +1550,37 @@
     while (el && el !== document.documentElement && el.nodeType === Node.ELEMENT_NODE) {
       let seg = el.tagName.toLowerCase();
 
-      if (el.id) {
+      // Check if current ancestor el has a unique ID and candidate path is unique
+      if (el !== element && el.id && typeof el.id === 'string' && el.id.trim()) {
         try {
-          const escaped = CSS.escape(el.id);
+          const escaped = CSS.escape(el.id.trim());
           if (document.querySelectorAll('#' + escaped).length === 1) {
             parts.unshift('#' + escaped);
-            break;
+            const candidate = parts.join(' > ');
+            if (document.querySelectorAll(candidate).length === 1 && document.querySelector(candidate) === element) {
+              return candidate;
+            }
+            parts.shift(); // Not unique yet; continue up the tree
           }
         } catch { /* ignore */ }
       }
 
-      const parent = el.parentNode;
-      if (parent) {
-        const sameTag = Array.from(parent.children).filter(c => c.tagName === el.tagName);
-        if (sameTag.length > 1) {
-          const idx = sameTag.indexOf(el) + 1;
-          seg += `:nth-of-type(${idx})`;
+      // Include primary class if present to increase specificity and resilience
+      if (el.classList && el.classList.length > 0) {
+        for (const cls of Array.from(el.classList)) {
+          if (!cls || cls.length < 2 || cls.startsWith('__devtools')) continue;
+          try {
+            seg += '.' + CSS.escape(cls);
+            break;
+          } catch { /* ignore */ }
         }
+      }
+
+      const parent = el.parentNode;
+      if (parent && parent.children) {
+        const sameTag = Array.from(parent.children).filter(c => c.tagName === el.tagName);
+        const idx = sameTag.indexOf(el) + 1;
+        seg += `:nth-of-type(${idx})`;
       }
 
       parts.unshift(seg);
@@ -842,8 +1591,6 @@
   }
 
   // ─── Boot — runs at document_start ────────────────────────────────────────
-  // fastInit does ONE storage read, hides page if needed, replays, reveals.
-  // This is the entire restore lifecycle in a single efficient call.
   fastInit();
 
 })();

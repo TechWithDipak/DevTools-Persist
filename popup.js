@@ -1,144 +1,155 @@
 /**
  * popup.js — Extension Popup Controller
  *
- * CRITICAL RULES (from hard-won debugging):
- * 1. Use ONLY callback-style chrome APIs here, NOT async/await at top level.
- *    Any silent exception before button listeners are attached = dead buttons.
- * 2. Attach ALL button listeners FIRST (synchronously in DOMContentLoaded).
- * 3. Async work (tab queries, messaging) happens AFTER buttons are live.
- * 4. Always handle chrome.runtime.lastError in every callback.
- * 5. sendMessage callbacks must check lastError before reading response.
+ * Uses callback-style chrome APIs and attaches all UI listeners synchronously
+ * on DOMContentLoaded so controls never stall if tab messaging fails.
  */
 
 document.addEventListener('DOMContentLoaded', function () {
+  // ─── DOM refs ───────────────────────────────────────────────────────────
+  const toggle            = document.getElementById('track-toggle');
+  const saveBtn           = document.getElementById('save-btn');
+  const saveBtnLabel      = saveBtn.querySelector('.btn-label');
+  const clearBtn          = document.getElementById('clear-btn');
+  const clearConfirmGroup = document.getElementById('clear-confirm-group');
+  const confirmClearBtn   = document.getElementById('confirm-clear-btn');
+  const cancelClearBtn    = document.getElementById('cancel-clear-btn');
+  const devToggleBtn      = document.getElementById('dev-toggle-btn');
+  const devPanel          = document.getElementById('dev-panel');
+  const devChevron        = document.getElementById('dev-chevron');
+  const debugToggle       = document.getElementById('debug-toggle');
+  const jsCodeArea        = document.getElementById('js-code');
+  const injectJsBtn       = document.getElementById('inject-js-btn');
+  const injectJsLabel     = injectJsBtn.querySelector('.btn-label');
+  const exportBtn         = document.getElementById('export-btn');
+  const importBtn         = document.getElementById('import-btn');
+  const importFile        = document.getElementById('import-file');
+  const changesList       = document.getElementById('changes-list');
+  const emptyState        = document.getElementById('empty-state');
+  const statusLabel       = document.getElementById('status-label');
+  const urlText           = document.getElementById('url-text');
+  const statChanges       = document.getElementById('stat-changes');
+  const statSize          = document.getElementById('stat-size');
+  const restrictedNotice  = document.getElementById('restricted-notice');
+  const restrictedText    = document.getElementById('restricted-text');
+  const mainContent       = document.getElementById('main-content');
+  const toastContainer    = document.getElementById('toast-container');
+  const shortcutKbd       = document.getElementById('shortcut-kbd');
 
-  // ─── DOM refs ──────────────────────────────────────────────────────────
-  const toggle       = document.getElementById('track-toggle');
-  const toggleWrap   = document.getElementById('toggle-wrap');
-  const saveBtn      = document.getElementById('save-btn');
-  const clearBtn     = document.getElementById('clear-btn');
-  const refreshBtn   = document.getElementById('refresh-btn');
-  const devToggleBtn = document.getElementById('dev-toggle-btn');
-  const devPanel     = document.getElementById('dev-panel');
-  const devChevron   = document.getElementById('dev-chevron');
-  const debugToggle  = document.getElementById('debug-toggle');
-  const jsCodeArea   = document.getElementById('js-code');
-  const injectJsBtn  = document.getElementById('inject-js-btn');
-  const exportBtn    = document.getElementById('export-btn');
-  const importBtn    = document.getElementById('import-btn');
-  const importFile   = document.getElementById('import-file');
-  const changesList  = document.getElementById('changes-list');
-  const emptyState   = document.getElementById('empty-state');
-  const statusBadge  = document.getElementById('status-badge');
-  const statusDot    = document.getElementById('status-dot');
-  const statusLabel  = document.getElementById('status-label');
-  const urlText      = document.getElementById('url-text');
-  const statChanges  = document.getElementById('stat-changes');
-  const statSize     = document.getElementById('stat-size');
-  const statStatus   = document.getElementById('stat-status');
-  const restrictedNotice = document.getElementById('restricted-notice');
-  const mainContent  = document.getElementById('main-content');
-  const toastContainer = document.getElementById('toast-container');
+  // ─── State ──────────────────────────────────────────────────────────────
+  let currentTabId     = null;
+  let currentTabUrl    = null;
+  let isReady          = false;
+  let isDeleting       = false;
+  let clearResetTimer  = null;
 
-  // ─── State ─────────────────────────────────────────────────────────────
-  let currentTabId  = null;
-  let currentTabUrl = null;
-  let isReady       = false; // content script is reachable
+  // Platform-accurate keyboard shortcut hint
+  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+  if (shortcutKbd) {
+    shortcutKbd.textContent = isMac ? '⌘⇧D' : 'Ctrl+Shift+D';
+  }
 
-  // ═══════════════════════════════════════════════════════════════════════
-  //  STEP 1: Attach all button listeners SYNCHRONOUSLY (before any async)
-  // ═══════════════════════════════════════════════════════════════════════
-
-  // Toggle tracking
-  toggleWrap.addEventListener('click', function (e) {
-    // Clicking the label fires twice — use only the checkbox change
-  });
+  // ════════════════════════════════════════════════════════════════════════
+  //  STEP 1: Attach all listeners synchronously
+  // ════════════════════════════════════════════════════════════════════════
 
   toggle.addEventListener('change', function () {
     if (!isReady) {
-      toggle.checked = !toggle.checked; // revert
+      toggle.checked = !toggle.checked;
       showToast('Extension not ready on this page', 'warning');
       return;
     }
     sendToContent({ action: 'toggle' }, function (resp) {
-      if (!resp) { showToast('No response from page', 'error'); return; }
+      if (!resp) {
+        toggle.checked = !toggle.checked;
+        showToast('No response from page', 'error');
+        return;
+      }
       updateStatus(resp.isActive, resp.changesCount);
+      syncExtensionBadge(resp.isActive, resp.changesCount);
     });
   });
 
-  // Save snapshot
   saveBtn.addEventListener('click', function () {
     if (!isReady) { showToast('Not available on this page', 'warning'); return; }
-    saveBtn.textContent = 'Saving…';
+    saveBtnLabel.textContent = 'Saving…';
     saveBtn.disabled = true;
     sendToContent({ action: 'saveSnapshot' }, function (resp) {
-      saveBtn.innerHTML = getSaveIcon() + ' Save Snapshot';
+      saveBtnLabel.textContent = 'Save Snapshot';
       saveBtn.disabled = false;
       if (!resp || !resp.success) {
         showToast('Save failed', 'error');
         return;
       }
-      showToast('Snapshot saved — ' + resp.changesCount + ' change' + (resp.changesCount !== 1 ? 's' : ''), 'success');
+      showToast('Saved ' + resp.changesCount + ' change' + (resp.changesCount !== 1 ? 's' : ''), 'success');
       refreshChangesList();
       refreshStats();
+      syncExtensionBadge(toggle.checked, resp.changesCount);
     });
   });
 
-  // Clear changes
+  // Inline two-step clear confirmation (avoids native confirm() closing popup)
   clearBtn.addEventListener('click', function () {
     if (!isReady) { showToast('Not available on this page', 'warning'); return; }
-    if (!confirm('Clear all saved changes for this page? This cannot be undone.')) return;
+    showClearConfirm(true);
+  });
+
+  cancelClearBtn.addEventListener('click', function () {
+    showClearConfirm(false);
+  });
+
+  confirmClearBtn.addEventListener('click', function () {
+    showClearConfirm(false);
+    if (!isReady) return;
     sendToContent({ action: 'clearChanges' }, function (resp) {
       if (!resp || !resp.success) { showToast('Clear failed', 'error'); return; }
       showToast('All changes cleared', 'success');
       statChanges.textContent = '0';
-      statStatus.textContent = 'Clean';
       renderChangesList([]);
       refreshStats();
+      syncExtensionBadge(toggle.checked, 0);
     });
   });
 
-  // Refresh changes list
-  refreshBtn.addEventListener('click', function () {
-    refreshChangesList();
-    refreshStats();
-  });
-
-  // Developer panel toggle
   devToggleBtn.addEventListener('click', function () {
-    const isOpen = devPanel.style.display !== 'none';
-    devPanel.style.display = isOpen ? 'none' : 'block';
-    devChevron.classList.toggle('open', !isOpen);
-    devToggleBtn.setAttribute('aria-expanded', String(!isOpen));
+    const isHidden = devPanel.hidden;
+    devPanel.hidden = !isHidden;
+    devChevron.classList.toggle('open', isHidden);
+    devToggleBtn.setAttribute('aria-expanded', String(isHidden));
   });
 
-  // Debug toggle
   debugToggle.addEventListener('change', function () {
     if (!isReady) return;
-    sendToContent({ action: 'setDebug', enabled: debugToggle.checked }, null);
+    sendToContent({ action: 'setDebug', enabled: debugToggle.checked }, function (resp) {
+      if (!resp || !resp.success) {
+        debugToggle.checked = !debugToggle.checked;
+      }
+    });
   });
 
-  // Inject JS
   injectJsBtn.addEventListener('click', function () {
     if (!isReady) { showToast('Not available on this page', 'warning'); return; }
     const code = jsCodeArea.value.trim();
-    if (!code) { showToast('No code to inject', 'warning'); return; }
-    injectJsBtn.textContent = 'Injecting…';
+    if (!code) { showToast('No code to run', 'warning'); return; }
+    injectJsLabel.textContent = 'Running…';
     injectJsBtn.disabled = true;
     sendToContent({ action: 'injectJS', code: code, label: 'Custom Override' }, function (resp) {
-      injectJsBtn.textContent = 'Inject & Save';
+      injectJsLabel.textContent = 'Run & Save';
       injectJsBtn.disabled = false;
       if (!resp || !resp.success) {
-        showToast('Injection failed: ' + (resp && resp.error ? resp.error : 'unknown error'), 'error');
+        showToast('Failed: ' + (resp && resp.error ? resp.error : 'unknown error'), 'error');
         return;
       }
-      showToast('JS injected & saved', 'success');
+      showToast('JS applied & saved', 'success');
       jsCodeArea.value = '';
       refreshChangesList();
+      refreshStats();
+      if (typeof resp.changesCount === 'number') {
+        syncExtensionBadge(toggle.checked, resp.changesCount);
+      }
     });
   });
 
-  // Export JSON
   exportBtn.addEventListener('click', function () {
     if (!isReady) { showToast('Not available on this page', 'warning'); return; }
     sendToContent({ action: 'exportChanges' }, function (resp) {
@@ -150,11 +161,10 @@ document.addEventListener('DOMContentLoaded', function () {
       a.download = 'devtools-persist-' + Date.now() + '.json';
       a.click();
       URL.revokeObjectURL(url);
-      showToast('Exported successfully', 'success');
+      showToast('Exported JSON', 'success');
     });
   });
 
-  // Import JSON
   importBtn.addEventListener('click', function () {
     if (!isReady) { showToast('Not available on this page', 'warning'); return; }
     importFile.click();
@@ -165,23 +175,34 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = function (e) {
+      try {
+        const parsed = JSON.parse(e.target.result);
+        if (!parsed || !Array.isArray(parsed.changes)) {
+          showToast('Import failed: invalid JSON structure', 'error');
+          return;
+        }
+      } catch {
+        showToast('Import failed: malformed JSON', 'error');
+        return;
+      }
       sendToContent({ action: 'importChanges', json: e.target.result }, function (resp) {
         if (!resp || !resp.success) {
           showToast('Import failed: ' + (resp && resp.error ? resp.error : 'bad format'), 'error');
           return;
         }
-        showToast('Imported ' + resp.count + ' changes', 'success');
+        showToast('Imported ' + resp.count + ' change' + (resp.count !== 1 ? 's' : ''), 'success');
         refreshChangesList();
         refreshStats();
+        syncExtensionBadge(toggle.checked, resp.count);
       });
     };
     reader.readAsText(file);
-    importFile.value = ''; // reset so same file can be re-imported
+    importFile.value = '';
   });
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ════════════════════════════════════════════════════════════════════════
   //  STEP 2: Query active tab and connect to content script
-  // ═══════════════════════════════════════════════════════════════════════
+  // ════════════════════════════════════════════════════════════════════════
   chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
     if (chrome.runtime.lastError || !tabs || !tabs.length) {
       showRestrictedState('Could not query active tab');
@@ -191,37 +212,36 @@ document.addEventListener('DOMContentLoaded', function () {
     const tab = tabs[0];
     currentTabId = tab.id;
 
-    // Check if URL is valid for extension operation
     if (!tab.url || !/^(https?|file):\/\//.test(tab.url)) {
-      showRestrictedState(tab.url || 'browser internal page');
+      showRestrictedState('Unavailable on browser internal pages');
       return;
     }
 
-    currentTabUrl = tab.url;
-    // Shorten URL for display
+    currentTabUrl = normalizeUrl(tab.url);
     try {
       const u = new URL(tab.url);
-      urlText.textContent = u.hostname + (u.pathname !== '/' ? u.pathname : '');
+      const displayUrl = u.protocol === 'file:'
+        ? u.pathname
+        : u.hostname + (u.pathname !== '/' ? u.pathname : '');
+      urlText.textContent = displayUrl;
+      urlText.title = tab.url;
     } catch {
       urlText.textContent = tab.url;
+      urlText.title = tab.url;
     }
 
-    // Try to get state from content script
     attemptConnect();
   });
 
-  // ─── Connection logic ─────────────────────────────────────────────────
   function attemptConnect() {
     sendToContent({ action: 'getState' }, function (resp) {
       if (!resp) {
-        // Content script not yet responding — try injecting it
         chrome.runtime.sendMessage({ action: 'injectScript', tabId: currentTabId }, function () {
           if (chrome.runtime.lastError) { /* ignore */ }
-          // Retry once after a brief delay
           setTimeout(function () {
             sendToContent({ action: 'getState' }, function (resp2) {
               if (!resp2) {
-                showRestrictedState('Could not connect to page. Please refresh the tab.');
+                showRestrictedState('Could not connect to page. Reload the tab and try again.');
                 return;
               }
               isReady = true;
@@ -238,40 +258,66 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function applyInitialState(resp) {
     updateStatus(resp.isActive, resp.changesCount);
-    toggle.checked = resp.isActive;
+    debugToggle.checked = Boolean(resp.debugMode);
     refreshChangesList();
     refreshStats();
   }
 
-  // ─── Helpers ──────────────────────────────────────────────────────────
+  // ─── Helpers ────────────────────────────────────────────────────────────
+
+  function showClearConfirm(show) {
+    clearTimeout(clearResetTimer);
+    clearBtn.hidden = show;
+    saveBtn.hidden = show;
+    clearConfirmGroup.hidden = !show;
+    if (show) {
+      clearResetTimer = setTimeout(function () {
+        showClearConfirm(false);
+      }, 4000);
+    }
+  }
 
   function showRestrictedState(reason) {
-    restrictedNotice.style.display = 'flex';
-    mainContent.style.opacity = '0.5';
-    mainContent.style.pointerEvents = 'none';
-    urlText.textContent = reason || 'Restricted page';
-    statStatus.textContent = 'N/A';
+    restrictedNotice.hidden = false;
+    if (restrictedText && reason) {
+      restrictedText.textContent = reason;
+    }
+    mainContent.classList.add('disabled');
+    mainContent.inert = true;
+    mainContent.querySelectorAll('button, input, textarea').forEach(function (el) {
+      el.disabled = true;
+    });
+    if (!urlText.textContent || urlText.textContent === 'Loading…') {
+      urlText.textContent = 'Restricted page';
+    }
   }
 
   function updateStatus(active, count) {
-    toggle.checked = active;
-    statusBadge.classList.toggle('active', active);
-    statusLabel.textContent = active ? 'Active' : 'Inactive';
-    statChanges.textContent = count || '0';
-    statStatus.textContent  = active ? 'Tracking' : 'Paused';
+    toggle.checked = Boolean(active);
+    statusLabel.textContent = active ? 'Recording' : 'Paused';
+    statusLabel.classList.toggle('active', Boolean(active));
+    statChanges.textContent = String(count || 0);
+  }
 
-    const sublabel = document.getElementById('track-sublabel');
-    if (sublabel) {
-      sublabel.textContent = active ? 'Monitoring DOM & CSS edits…' : 'Monitor DOM & CSS edits';
-    }
+  function syncExtensionBadge(isActive, count) {
+    if (!currentTabId) return;
+    chrome.runtime.sendMessage({
+      action: 'updateBadge',
+      tabId: currentTabId,
+      isActive: Boolean(isActive),
+      count: count || 0
+    }, function () {
+      if (chrome.runtime.lastError) { /* ignore */ }
+    });
   }
 
   function refreshChangesList() {
     if (!isReady) return;
     sendToContent({ action: 'getChanges' }, function (resp) {
       if (!resp) return;
-      renderChangesList(resp.changes || []);
-      statChanges.textContent = (resp.changes || []).length;
+      const list = resp.changes || [];
+      renderChangesList(list);
+      statChanges.textContent = String(list.length);
     });
   }
 
@@ -284,15 +330,71 @@ document.addEventListener('DOMContentLoaded', function () {
     });
   }
 
+  function createDeleteIcon() {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+
+    const line1 = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line1.setAttribute('x1', '18');
+    line1.setAttribute('y1', '6');
+    line1.setAttribute('x2', '6');
+    line1.setAttribute('y2', '18');
+    line1.setAttribute('stroke', 'currentColor');
+    line1.setAttribute('stroke-width', '2');
+    line1.setAttribute('stroke-linecap', 'round');
+
+    const line2 = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line2.setAttribute('x1', '6');
+    line2.setAttribute('y1', '6');
+    line2.setAttribute('x2', '18');
+    line2.setAttribute('y2', '18');
+    line2.setAttribute('stroke', 'currentColor');
+    line2.setAttribute('stroke-width', '2');
+    line2.setAttribute('stroke-linecap', 'round');
+
+    svg.appendChild(line1);
+    svg.appendChild(line2);
+    return svg;
+  }
+
+  function describeChange(change) {
+    if (change.type === 'inlineStyle') {
+      if (change.cleared || change.cssText === '') return 'style cleared';
+      if (change.property && change.value) return change.property + ': ' + change.value;
+      return change.cssText || '';
+    }
+    if (change.type === 'characterData') {
+      return change.newValue ? '"' + change.newValue + '"' : 'text cleared';
+    }
+    if (change.type === 'attribute') {
+      return change.attributeName + (change.newValue != null ? '=' + change.newValue : ' removed');
+    }
+    if (change.type === 'jsOverride') {
+      return change.code || '';
+    }
+    if (change.type === 'nodeRemoved') {
+      return change.tagName ? 'removed <' + change.tagName + '>' : 'element removed';
+    }
+    if (change.type === 'nodeInserted') {
+      return 'element inserted';
+    }
+    return '';
+  }
+
   function renderChangesList(changes) {
-    changesList.innerHTML = '';
+    while (changesList.firstChild) {
+      changesList.removeChild(changesList.firstChild);
+    }
 
     if (!changes || changes.length === 0) {
       changesList.appendChild(emptyState);
       return;
     }
 
-    // Show most recent 30 changes, newest first
     const visible = changes.slice(-30).reverse();
     visible.forEach(function (change, i) {
       const realIndex = changes.length - 1 - i;
@@ -308,29 +410,55 @@ document.addEventListener('DOMContentLoaded', function () {
 
       const selector = document.createElement('span');
       selector.className = 'change-selector';
-      selector.title = change.selector || change.styleId || change.label || '';
-      selector.textContent = truncate(change.selector || change.styleId || change.label || '(unknown)', 28);
+      const targetName = change.selector || change.parentSelector || change.styleId || change.label || '(unknown)';
+      selector.title = targetName;
+      selector.textContent = truncate(targetName, 32);
 
-      const time = document.createElement('span');
-      time.className = 'change-time';
-      time.textContent = change.timestamp ? timeAgo(change.timestamp) : '';
+      const meta = document.createElement('div');
+      meta.className = 'change-meta';
+
+      const detail = describeChange(change);
+      if (detail) {
+        const detailSpan = document.createElement('span');
+        detailSpan.className = 'change-detail';
+        detailSpan.title = detail;
+        detailSpan.textContent = detail;
+        meta.appendChild(detailSpan);
+      }
+
+      if (change.timestamp) {
+        const timeSpan = document.createElement('span');
+        timeSpan.textContent = (detail ? '· ' : '') + timeAgo(change.timestamp);
+        meta.appendChild(timeSpan);
+      }
 
       info.appendChild(selector);
-      info.appendChild(time);
+      info.appendChild(meta);
 
       const delBtn = document.createElement('button');
+      delBtn.type = 'button';
       delBtn.className = 'change-delete-btn';
       delBtn.title = 'Delete this change';
-      delBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none"><line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+      delBtn.setAttribute('aria-label', 'Delete ' + labelForType(change.type) + ' change on ' + targetName);
+      delBtn.appendChild(createDeleteIcon());
       delBtn.addEventListener('click', function (e) {
         e.stopPropagation();
+        if (isDeleting) return;
+        isDeleting = true;
+        changesList.querySelectorAll('.change-delete-btn').forEach(function (btn) {
+          btn.disabled = true;
+        });
+
         sendToContent({ action: 'deleteChange', index: realIndex }, function (resp) {
-          if (resp && resp.success) {
-            item.style.opacity = '0';
-            item.style.transform = 'translateX(10px)';
-            item.style.transition = 'all 0.15s ease';
-            setTimeout(function () { refreshChangesList(); }, 150);
+          isDeleting = false;
+          if (!resp || !resp.success) {
+            showToast('Failed to delete change', 'error');
+            refreshChangesList();
+            return;
           }
+          refreshChangesList();
+          refreshStats();
+          syncExtensionBadge(toggle.checked, resp.changesCount);
         });
       });
 
@@ -341,11 +469,6 @@ document.addEventListener('DOMContentLoaded', function () {
     });
   }
 
-  // ─── Messaging helper ──────────────────────────────────────────────────
-  /**
-   * Send a message to the content script on the current tab.
-   * Always handles lastError before calling the callback.
-   */
   function sendToContent(msg, callback) {
     if (!currentTabId) {
       if (callback) callback(null);
@@ -353,7 +476,6 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     chrome.tabs.sendMessage(currentTabId, msg, function (response) {
       if (chrome.runtime.lastError) {
-        // Silently handle — content script not ready
         if (callback) callback(null);
         return;
       }
@@ -361,40 +483,17 @@ document.addEventListener('DOMContentLoaded', function () {
     });
   }
 
-  // ─── Toast system ──────────────────────────────────────────────────────
   function showToast(message, type) {
     const toast = document.createElement('div');
     toast.className = 'toast ' + (type || '');
-
-    // Prefix a contextual icon for visual scanning
-    const icons = {
-      success: '✓',
-      error:   '✕',
-      warning: '⚠'
-    };
-    const icon = icons[type];
-    if (icon) {
-      const iconSpan = document.createElement('span');
-      iconSpan.style.cssText = 'font-weight:800;font-size:11px;opacity:0.9';
-      iconSpan.textContent = icon;
-      toast.appendChild(iconSpan);
-    }
-
-    const text = document.createElement('span');
-    text.textContent = message;
-    toast.appendChild(text);
-
+    toast.textContent = message;
     toastContainer.appendChild(toast);
 
     setTimeout(function () {
-      toast.style.animation = 'toast-out 200ms ease forwards';
-      setTimeout(function () {
-        if (toast.parentNode) toast.parentNode.removeChild(toast);
-      }, 200);
-    }, 2500);
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    }, 2400);
   }
 
-  // ─── Utilities ────────────────────────────────────────────────────────
   function labelForType(type) {
     const map = {
       characterData: 'Text',
@@ -415,7 +514,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function timeAgo(ts) {
     const diff = Date.now() - ts;
-    if (diff < 60000)  return Math.round(diff / 1000) + 's ago';
+    if (diff < 60000) return Math.max(0, Math.round(diff / 1000)) + 's ago';
     if (diff < 3600000) return Math.round(diff / 60000) + 'm ago';
     if (diff < 86400000) return Math.round(diff / 3600000) + 'h ago';
     return new Date(ts).toLocaleDateString();
@@ -427,8 +526,21 @@ document.addEventListener('DOMContentLoaded', function () {
     return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   }
 
-  function getSaveIcon() {
-    return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><polyline points="17 21 17 13 7 13 7 21" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><polyline points="7 3 7 8 15 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  function normalizeUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    try {
+      const u = new URL(url);
+      u.hash = '';
+      if (u.protocol === 'file:') {
+        return u.href;
+      }
+      let pathname = u.pathname;
+      if (pathname.length > 1 && pathname.endsWith('/')) {
+        pathname = pathname.slice(0, -1);
+      }
+      return u.origin + pathname + (u.search || '');
+    } catch {
+      return url.split('#')[0];
+    }
   }
-
 });
